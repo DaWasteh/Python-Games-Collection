@@ -81,17 +81,19 @@ class Config:
 
     # Map Settings
     MAPS: dict[str, MapConfig] = {
-        "classic": {"name": "Classic", "desc": "Faire Spiegelkarte", "type": "symmetric", "color": (255, 220, 60)},
-        "industrial": {"name": "Industrial", "desc": "Stahl & Korridore", "steel_ratio": 0.42, "color": (80, 220, 255)},
-        "desert": {"name": "Desert", "desc": "Zerstörbare Sandruinen", "brick_ratio": 0.68, "color": (255, 175, 70)},
-        "arena": {"name": "Arena", "desc": "Offen, schnell, wenig Deckung", "color": (205, 150, 255)},
-        "crossfire": {"name": "Crossfire", "desc": "Vier Basen, zentrale Hotzone", "color": (255, 95, 95)},
-        "islands": {"name": "Islands", "desc": "Inseln mit Brückenlinien", "color": (90, 255, 170)},
+        "classic": {"name": "Classic", "desc": "Symmetrische Battle-City", "type": "curated", "color": (255, 220, 60)},
+        "industrial": {"name": "Industrial", "desc": "Stahlwerk mit breiten Lanes", "steel_ratio": 0.42, "color": (80, 220, 255)},
+        "desert": {"name": "Desert Ruins", "desc": "Sandruinen & Flanken", "brick_ratio": 0.72, "color": (255, 178, 82)},
+        "arena": {"name": "Neon Arena", "desc": "Schnell, offen, klare Deckung", "color": (205, 150, 255)},
+        "crossfire": {"name": "Crossfire", "desc": "Vier Basen, tödliche Mitte", "color": (255, 95, 95)},
+        "islands": {"name": "Islands", "desc": "Wandinseln & Brückenlinien", "color": (90, 255, 170)},
+        "depot": {"name": "Neon Depot", "desc": "Container, Gassen, Abkürzungen", "color": (70, 240, 255)},
+        "citadel": {"name": "Citadel", "desc": "Festung mit vier Toren", "color": (255, 130, 110)},
         "mission_1": {"name": "Mission 1: Tor", "desc": "Tutorial: Pythaner-Tor", "color": (120, 255, 160)},
         "mission_2": {"name": "Mission 2: Rostpass", "desc": "Quest: Konvoi sichern", "color": (255, 195, 80)},
         "mission_3": {"name": "Mission 3: Ferrum-Brücke", "desc": "Finale: Rust-Angriff stoppen", "color": (255, 105, 105)},
     }
-    MAP_ORDER: list[str] = ["classic", "industrial", "desert", "arena", "crossfire", "islands"]
+    MAP_ORDER: list[str] = ["classic", "industrial", "desert", "arena", "crossfire", "islands", "depot", "citadel"]
     MISSION_ORDER: list[str] = ["mission_1", "mission_2", "mission_3"]
     FFA_TOTAL_TANKS = 8
 
@@ -226,40 +228,132 @@ class EnemyState:
 # BACKGROUND RENDERER
 # ============================================================================
 class BackgroundRenderer:
-    """Zeichnet Hintergrund mit Grid-Muster, pulsierendem Glow und atmosphärischer Beleuchtung"""
+    """Map-spezifischer, gecachter Pixel-Art-Boden mit subtiler Atmosphäre."""
+
+    THEMES = {
+        "classic": {"base": (18, 20, 30), "tile": (29, 32, 45), "line": (52, 57, 80), "accent": (255, 220, 60)},
+        "industrial": {"base": (14, 19, 23), "tile": (25, 31, 36), "line": (54, 65, 72), "accent": (80, 220, 255)},
+        "desert": {"base": (48, 38, 24), "tile": (72, 58, 36), "line": (112, 86, 48), "accent": (255, 178, 82)},
+        "arena": {"base": (13, 16, 32), "tile": (25, 28, 48), "line": (67, 58, 105), "accent": (205, 150, 255)},
+        "crossfire": {"base": (30, 17, 24), "tile": (45, 27, 36), "line": (90, 47, 58), "accent": (255, 95, 95)},
+        "islands": {"base": (12, 33, 30), "tile": (22, 48, 42), "line": (48, 92, 76), "accent": (90, 255, 170)},
+        "depot": {"base": (10, 19, 28), "tile": (20, 37, 48), "line": (52, 80, 96), "accent": (70, 240, 255)},
+        "citadel": {"base": (35, 25, 28), "tile": (54, 42, 46), "line": (92, 65, 66), "accent": (255, 130, 110)},
+        "mission_1": {"base": (16, 28, 24), "tile": (28, 48, 38), "line": (62, 94, 72), "accent": (120, 255, 160)},
+        "mission_2": {"base": (48, 34, 22), "tile": (70, 48, 30), "line": (112, 82, 48), "accent": (255, 195, 80)},
+        "mission_3": {"base": (35, 24, 30), "tile": (52, 38, 42), "line": (94, 63, 68), "accent": (255, 105, 105)},
+    }
+
     def __init__(self, grid_size=50) -> None:
         self.grid_size = grid_size
-        self.background = None
+        self._static_cache: dict[str, pygame.Surface] = {}
 
-    def draw(self, surface) -> None:
-        """Zeichnet den verbesserten Hintergrund"""
+    @staticmethod
+    def _shift_color(color, amount):
+        return tuple(max(0, min(255, component + amount)) for component in color)
+
+    def _theme(self, map_type):
+        return self.THEMES.get(map_type, self.THEMES["classic"])
+
+    def _build_static_surface(self, map_type):
+        """Pre-rendered floor; avoids expensive texture work every frame."""
+        theme = self._theme(map_type)
+        surf = pygame.Surface((Config.WIDTH, Config.HEIGHT))
+        surf.fill(theme["base"])
+        tile = theme["tile"]
+        line = theme["line"]
+        gs = self.grid_size
+
+        # Pixel-tile pattern with deterministic shade variation.
+        for y in range(0, Config.HEIGHT, gs):
+            for x in range(0, Config.WIDTH, gs):
+                shade = ((x // gs * 9 + y // gs * 13 + len(map_type) * 7) % 13) - 6
+                rect = pygame.Rect(x, y, gs, gs)
+                pygame.draw.rect(surf, self._shift_color(tile, shade), rect)
+                if (x // gs + y // gs) % 5 == 0:
+                    pygame.draw.rect(surf, self._shift_color(tile, 10), rect.inflate(-18, -18), 1)
+
+        # Clean grid: visible enough for tactical positioning, not neon-noisy.
+        for x in range(0, Config.WIDTH + 1, gs):
+            pygame.draw.line(surf, line, (x, 0), (x, Config.HEIGHT), 1)
+        for y in range(0, Config.HEIGHT + 1, gs):
+            pygame.draw.line(surf, line, (0, y), (Config.WIDTH, y), 1)
+
+        self._draw_static_decor(surf, map_type, theme)
+        return surf
+
+    def _draw_static_decor(self, surf, map_type, theme) -> None:
+        accent = theme["accent"]
+
+        # Fine grit / scratches: deterministic, cache-only, gives every floor a material feel.
+        for i in range(180):
+            x = (i * 97 + len(map_type) * 41) % Config.WIDTH
+            y = (i * 53 + len(map_type) * 79) % Config.HEIGHT
+            color = self._shift_color(theme["line"], -10 if i % 2 else 18)
+            if i % 4 == 0:
+                pygame.draw.line(surf, color, (x, y), (min(Config.WIDTH, x + 12), y), 1)
+            else:
+                pygame.draw.circle(surf, color, (x, y), 1)
+
+        cx, cy = Config.WIDTH // 2, Config.HEIGHT // 2
+        if map_type in ("arena", "crossfire"):
+            for radius in (170, 250, 330):
+                pygame.draw.circle(surf, self._shift_color(accent, -50), (cx, cy), radius, 2)
+            pygame.draw.line(surf, self._shift_color(accent, -35), (0, cy), (Config.WIDTH, cy), 3)
+            pygame.draw.line(surf, self._shift_color(accent, -35), (cx, 0), (cx, Config.HEIGHT), 3)
+        elif map_type in ("industrial", "depot"):
+            for x in range(145, Config.WIDTH, 360):
+                pygame.draw.rect(surf, (26, 31, 36), (x, 150, 120, 34), border_radius=4)
+                pygame.draw.rect(surf, self._shift_color(accent, -20), (x, 150, 120, 34), 2, border_radius=4)
+                for stripe in range(-40, 130, 22):
+                    pygame.draw.line(surf, (250, 200, 70), (x + stripe, 184), (x + stripe + 32, 150), 4)
+            for y in range(270, Config.HEIGHT - 150, 260):
+                pygame.draw.line(surf, self._shift_color(accent, -60), (120, y), (Config.WIDTH - 120, y), 2)
+        elif map_type in ("desert", "mission_2"):
+            for i in range(26):
+                x = (i * 173 + 90) % Config.WIDTH
+                y = (i * 119 + 160) % Config.HEIGHT
+                pygame.draw.arc(surf, self._shift_color(accent, -55), (x - 70, y - 22, 140, 44), 0, math.pi, 2)
+            for i in range(18):
+                x = (i * 211 + 130) % Config.WIDTH
+                y = (i * 157 + 220) % Config.HEIGHT
+                pygame.draw.line(surf, self._shift_color(theme["line"], -30), (x, y), (x + 36, y + 18), 2)
+                pygame.draw.line(surf, self._shift_color(theme["line"], -30), (x + 20, y + 10), (x + 5, y + 34), 1)
+        elif map_type == "islands":
+            for x, y, w, h in [(185, 160, 210, 92), (1060, 190, 250, 110), (315, 770, 250, 104), (1000, 805, 230, 98)]:
+                pygame.draw.ellipse(surf, (18, 66, 70), (x, y, w, h))
+                pygame.draw.ellipse(surf, self._shift_color(accent, -70), (x + 8, y + 8, w - 16, h - 16), 2)
+        elif map_type == "citadel":
+            for x in range(150, Config.WIDTH, 250):
+                pygame.draw.line(surf, (86, 58, 62), (x, 120), (x + 75, 205), 2)
+                pygame.draw.line(surf, (86, 58, 62), (x + 45, 760), (x - 15, 860), 2)
+            for rect in [(690, 95, 220, 36), (690, Config.HEIGHT - 132, 220, 36)]:
+                pygame.draw.rect(surf, self._shift_color(accent, -40), rect, border_radius=6)
+                pygame.draw.rect(surf, (55, 35, 38), rect, 2, border_radius=6)
+
+    def draw(self, surface, map_type="classic") -> None:
+        """Draws the themed battlefield background and dynamic glows."""
+        if map_type not in self._static_cache:
+            self._static_cache[map_type] = self._build_static_surface(map_type)
+        surface.blit(self._static_cache[map_type], (0, 0))
+
         tick = pygame.time.get_ticks() / 1000
+        theme = self._theme(map_type)
+        dynamic = pygame.Surface((Config.WIDTH, Config.HEIGHT), pygame.SRCALPHA)
+        accent = theme["accent"]
 
-        # Dunkler Hintergrund
-        surface.fill((18, 18, 24))
+        # Soft map-colored atmosphere around the center and a warm base glow near the Eagle.
+        center_alpha = int(18 + 7 * math.sin(tick * 0.7))
+        pygame.draw.circle(dynamic, (*accent, center_alpha), (Config.WIDTH // 2, Config.HEIGHT // 2), 360)
+        eagle_alpha = int(34 + 10 * math.sin(tick * 0.9))
+        pygame.draw.circle(dynamic, (255, 215, 0, eagle_alpha), (Config.WIDTH // 2, Config.HEIGHT - 70), 220)
 
-        # Pulsierendes Grid
-        grid_color_base = (45, 45, 55)
-        for i in range(0, Config.HEIGHT, self.grid_size):
-            pulse = int(15 * math.sin(tick * 0.5 + i / 150))
-            alpha = 25 + pulse
-            color = (*grid_color_base, max(10, min(50, alpha)))
-            pygame.draw.line(surface, color, (0, i), (Config.WIDTH, i), 1)
+        # Very subtle scanline pulse to keep the battlefield alive without hurting readability.
+        for y in range(0, Config.HEIGHT, self.grid_size * 2):
+            alpha = int(9 + 5 * math.sin(tick * 1.2 + y / 95))
+            pygame.draw.line(dynamic, (255, 255, 255, alpha), (0, y), (Config.WIDTH, y), 1)
 
-        for i in range(0, Config.WIDTH, self.grid_size):
-            pulse = int(15 * math.cos(tick * 0.5 + i / 150))
-            alpha = 25 + pulse
-            color = (*grid_color_base, max(10, min(50, alpha)))
-            pygame.draw.line(surface, color, (i, 0), (i, Config.HEIGHT), 1)
-
-        # Zentrale Beleuchtung (Eagle-Bereich)
-        eagle_x, eagle_y = Config.WIDTH // 2, Config.HEIGHT - 60
-        glow_radius = 200
-        glow_surf = pygame.Surface((glow_radius * 2, glow_radius * 2), pygame.SRCALPHA)
-        glow_alpha = int(15 + 5 * math.sin(tick * 0.8))
-        glow_color = (255, 215, 0, glow_alpha)
-        pygame.draw.circle(glow_surf, glow_color, (glow_radius, glow_radius), glow_radius)
-        surface.blit(glow_surf, (eagle_x - glow_radius, eagle_y - glow_radius))
+        surface.blit(dynamic, (0, 0))
 
 class EagleState:
     PROTECTED = "protected"
@@ -2357,6 +2451,18 @@ class MapGenerator:
         "arena": MapTheme("Arena", (15, 20, 35), (30, 35, 50),
                          [(100, 70, 120), (130, 90, 150), (80, 60, 100)],
                          (200, 150, 255)),
+        "crossfire": MapTheme("Crossfire", (30, 17, 24), (45, 27, 36),
+                              [(120, 60, 66), (150, 76, 80), (95, 54, 62)],
+                              (255, 95, 95)),
+        "islands": MapTheme("Islands", (12, 33, 30), (22, 48, 42),
+                            [(62, 115, 84), (90, 145, 96), (48, 96, 76)],
+                            (90, 255, 170)),
+        "depot": MapTheme("Neon Depot", (10, 19, 28), (20, 37, 48),
+                          [(65, 82, 95), (86, 105, 122), (52, 68, 82)],
+                          (70, 240, 255)),
+        "citadel": MapTheme("Citadel", (35, 25, 28), (54, 42, 46),
+                            [(116, 74, 70), (142, 90, 80), (90, 62, 66)],
+                            (255, 130, 110)),
     }
 
     def __init__(self, map_type="classic", seed=None) -> None:
@@ -2368,22 +2474,26 @@ class MapGenerator:
         self.map_config = Config.MAPS.get(map_type, Config.MAPS["classic"])
 
     def generate(self):
-        """Generiert eine Karte basierend auf Map-Typ"""
+        """Generiert eine Karte basierend auf Map-Typ."""
         if self.map_type == "classic":
-            return self._generate_symmetric()
+            return self._generate_classic_city()
         if self.map_type == "industrial":
             return self._generate_industrial_factory()
         if self.map_type == "desert":
-            return self._generate_recursive_backtracking(brick_heavy=True)
+            return self._generate_desert_ruins()
         if self.map_type == "arena":
             return self._generate_open_arena()
         if self.map_type == "crossfire":
             return self._generate_crossfire()
         if self.map_type == "islands":
             return self._generate_islands()
+        if self.map_type == "depot":
+            return self._generate_neon_depot()
+        if self.map_type == "citadel":
+            return self._generate_citadel()
         if self.map_type.startswith("mission_"):
             return self._generate_mission_map()
-        return self._generate_recursive_backtracking()
+        return self._generate_classic_city()
 
     def _clear_rect(self, grid, cx, cy, radius=2) -> None:
         """Räumt einen kleinen Bereich im Grid frei."""
@@ -2438,6 +2548,78 @@ class MapGenerator:
                     walls.append(Wall(x * Config.GRID_SIZE, y * Config.GRID_SIZE,
                                     Config.GRID_SIZE, Config.GRID_SIZE, wall_type))
         return walls
+
+    def _tag_grid_to_walls(self, grid, steel_tags=None, brick_tags=None):
+        """Konvertiert kuratierte Tag-Grids zu Wänden mit lesbarer Materialverteilung."""
+        steel_tags = steel_tags or {"steel", "border", "reactor", "machine", "gate", "tower", "container"}
+        brick_tags = brick_tags or {"brick", "crate", "ruin", "sandbag", "rock", "pillar", "barricade"}
+        walls = []
+        grid_h = len(grid)
+        grid_w = len(grid[0])
+        for y in range(grid_h):
+            for x in range(grid_w):
+                tag = grid[y][x]
+                if not tag:
+                    continue
+                if tag in steel_tags:
+                    wall_type = WallType.STEEL
+                elif tag in brick_tags:
+                    wall_type = WallType.BRICK
+                else:
+                    pattern = (x * 19 + y * 23 + len(str(tag)) * 11) % 100
+                    wall_type = WallType.STEEL if pattern < 45 else WallType.BRICK
+                walls.append(Wall(x * Config.GRID_SIZE, y * Config.GRID_SIZE,
+                                  Config.GRID_SIZE, Config.GRID_SIZE, wall_type))
+        return walls
+
+    def _add_border(self, grid, tag="border") -> None:
+        grid_h = len(grid)
+        grid_w = len(grid[0])
+        for x in range(grid_w):
+            grid[0][x] = tag
+            grid[grid_h - 1][x] = tag
+        for y in range(grid_h):
+            grid[y][0] = tag
+            grid[y][grid_w - 1] = tag
+
+    def _add_block(self, grid, sx, sy, w, h, tag) -> None:
+        grid_h = len(grid)
+        grid_w = len(grid[0])
+        for yy in range(sy, sy + h):
+            for xx in range(sx, sx + w):
+                if 0 < xx < grid_w - 1 and 0 < yy < grid_h - 1:
+                    grid[yy][xx] = tag
+
+    def _mirror_points(self, grid, points, tag, mirror_x=True, mirror_y=False) -> None:
+        grid_h = len(grid)
+        grid_w = len(grid[0])
+        for x, y in points:
+            candidates = {(x, y)}
+            if mirror_x:
+                candidates.add((grid_w - 1 - x, y))
+            if mirror_y:
+                candidates.add((x, grid_h - 1 - y))
+            if mirror_x and mirror_y:
+                candidates.add((grid_w - 1 - x, grid_h - 1 - y))
+            for px, py in candidates:
+                if 0 < px < grid_w - 1 and 0 < py < grid_h - 1:
+                    grid[py][px] = tag
+
+    def _finish_curated_grid(self, grid, center_clear=1):
+        """Freie Spawns, Eagle-Zone und Hauptwege für alle handgebauten Maps."""
+        grid_h = len(grid)
+        grid_w = len(grid[0])
+        center = (grid_w // 2, grid_h // 2)
+        spawns = [(2, 2), (grid_w - 3, 2), (2, grid_h - 3), (grid_w - 3, grid_h - 3)]
+        for spawn in spawns:
+            self._clear_rect(grid, spawn[0], spawn[1], 2)
+            self._carve_line(grid, spawn, center, width=0)
+        self._clear_rect(grid, center[0], center[1], center_clear)
+        eagle = (grid_w // 2, grid_h - 2)
+        self._clear_rect(grid, eagle[0], eagle[1], 3)
+        self._carve_line(grid, eagle, center, width=0)
+        self._add_border(grid)
+        return self._tag_grid_to_walls(grid)
 
     def _generate_recursive_backtracking(self, brick_heavy=False):
         """Labyrinth-Generator mit Recursive Backtracking
@@ -2503,6 +2685,84 @@ class MapGenerator:
                     path_neighbors += 1
             if path_neighbors >= 2:
                 grid[y][x] = 0
+
+    def _generate_classic_city(self):
+        """Handgebaute Battle-City: symmetrisch, lesbar und mit zerstörbarer Deckung."""
+        grid_w = Config.WIDTH // Config.GRID_SIZE
+        grid_h = Config.HEIGHT // Config.GRID_SIZE
+        grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
+
+        def add_mirrored(sx, sy, w, h, tag) -> None:
+            positions = {
+                (sx, sy),
+                (grid_w - sx - w, sy),
+                (sx, grid_h - sy - h),
+                (grid_w - sx - w, grid_h - sy - h),
+            }
+            for px, py in positions:
+                self._add_block(grid, px, py, w, h, tag)
+
+        # Stadtblöcke mit klaren Straßen: Stahl als Anker, Ziegel als zerstörbare Cover.
+        for block in [
+            (4, 4, 3, 2, "brick"), (9, 4, 2, 4, "steel"), (14, 3, 1, 4, "brick"),
+            (5, 9, 4, 1, "brick"), (12, 9, 2, 2, "steel"), (18, 8, 3, 1, "brick"),
+            (7, 14, 2, 3, "brick"), (13, 15, 3, 1, "steel"),
+        ]:
+            add_mirrored(*block)
+
+        # Markante Mitte: kleine, offene Kreuzung statt Labyrinth.
+        cx, cy = grid_w // 2, grid_h // 2
+        for x in range(cx - 4, cx + 5):
+            if x not in (cx - 1, cx, cx + 1):
+                grid[cy - 2][x] = "brick"
+                grid[cy + 2][x] = "brick"
+        for y in range(cy - 3, cy + 4):
+            if y not in (cy - 1, cy, cy + 1):
+                grid[y][cx - 4] = "steel"
+                grid[y][cx + 4] = "steel"
+
+        # Hauptstraßen und diagonale Spawn-Routen freihalten.
+        for lane_y in (3, cy, grid_h - 4):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (3, cx, grid_w - 4):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
+
+        return self._finish_curated_grid(grid, center_clear=2)
+
+    def _generate_desert_ruins(self):
+        """Sandruinen mit langen Sichtlinien, flankierenden Wegen und viel zerstörbarer Deckung."""
+        grid_w = Config.WIDTH // Config.GRID_SIZE
+        grid_h = Config.HEIGHT // Config.GRID_SIZE
+        grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
+        cx, cy = grid_w // 2, grid_h // 2
+
+        def ruin_line(points, tag="ruin") -> None:
+            for x, y in points:
+                if 0 < x < grid_w - 1 and 0 < y < grid_h - 1:
+                    grid[y][x] = tag
+
+        # Zerfallene Mauern statt Zufalls-Labyrinth: erkennbar und taktisch.
+        for y in (5, 9, 15, 19):
+            ruin_line([(x, y) for x in range(4, 13) if x not in (7, 11)], "ruin")
+            ruin_line([(grid_w - 1 - x, y) for x in range(4, 13) if x not in (7, 11)], "ruin")
+        for x in (6, 11, grid_w - 7, grid_w - 12):
+            ruin_line([(x, y) for y in range(6, 18) if y not in (10, 13)], "ruin")
+
+        # Solide Obelisken als Fixpunkte; Sandbags sind zerstörbar.
+        for px, py in [(cx - 5, cy - 4), (cx + 5, cy - 4), (cx - 5, cy + 4), (cx + 5, cy + 4)]:
+            self._add_block(grid, px, py, 1, 2, "tower")
+        for px, py in [(cx - 2, cy - 6), (cx + 1, cy + 5), (5, cy), (grid_w - 8, cy)]:
+            self._add_block(grid, px, py, 3, 1, "sandbag")
+
+        # Oasen-/Wadi-Lanes bewusst offen halten.
+        for lane_y in (4, cy, grid_h - 5):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (cx - 6, cx, cx + 6):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
+
+        return self._finish_curated_grid(grid, center_clear=2)
 
     def _generate_symmetric(self):
         """Symmetrische Karte für fairen Mehrspieler-Spaß
@@ -2771,110 +3031,161 @@ class MapGenerator:
         return area
 
     def _generate_open_arena(self):
-        """Offene Arena mit wenigen Deckungen
-
-        Ideal für schnelle Matches.
-        """
+        """Neon-Arena: sehr offen, aber mit bewusst platzierten Cover-Pods."""
         grid_w = Config.WIDTH // Config.GRID_SIZE
         grid_h = Config.HEIGHT // Config.GRID_SIZE
-
-        # Alles als Weg initialisieren
         grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
+        cx, cy = grid_w // 2, grid_h // 2
 
-        # Außenwände
-        for x in range(grid_w):
-            grid[0][x] = 1
-            grid[grid_h - 1][x] = 1
-        for y in range(grid_h):
-            grid[y][0] = 1
-            grid[y][grid_w - 1] = 1
+        # Kleine, robuste Fixpunkte statt zufälliger Blockklumpen.
+        for px, py in [(cx - 6, cy - 1), (cx + 5, cy - 1), (cx - 1, cy - 5), (cx - 1, cy + 4)]:
+            self._add_block(grid, px, py, 2, 2, "steel")
+        for px, py in [(6, 6), (grid_w - 9, 6), (6, grid_h - 8), (grid_w - 9, grid_h - 8)]:
+            self._add_block(grid, px, py, 3, 1, "crate")
+            self._add_block(grid, px + 1, py + 2, 1, 2, "crate")
 
-        # Einige Deckungs-Strukturen
-        structure_count = random.randint(8, 15)
-        for _ in range(structure_count):
-            sx = random.randint(2, grid_w - 4)
-            sy = random.randint(2, grid_h - 4)
-            size = random.randint(2, 4)
-            for dy in range(size):
-                for dx in range(size):
-                    if 0 < sy + dy < grid_h - 1 and 0 < sx + dx < grid_w - 1:
-                        grid[sy + dy][sx + dx] = 1
+        # Offene Schussachsen: nur die Ränder und Cover-Pods bremsen das Tempo.
+        for lane_y in (cy - 4, cy, cy + 4):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (cx - 6, cx, cx + 6):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
 
-        # Spawn-Bereiche frei halten
-        spawn_zones = [(2, 2), (grid_w - 4, 2), (2, grid_h - 4), (grid_w - 4, grid_h - 4)]
-        for sx, sy in spawn_zones:
-            for dy in range(3):
-                for dx in range(3):
-                    if 0 < sy + dy < grid_h - 1 and 0 < sx + dx < grid_w - 1:
-                        grid[sy + dy][sx + dx] = 0
-
-        self._apply_gameplay_safety(grid)
-        return self._grid_to_walls(grid, steel_heavy=True)
+        return self._finish_curated_grid(grid, center_clear=2)
 
     def _generate_crossfire(self):
-        """Vier Basen mit zentralem Kampfbereich und klaren Schussachsen."""
+        """Vier Basen, zentrale Hotzone und klare Crossfire-Lanes."""
         grid_w = Config.WIDTH // Config.GRID_SIZE
         grid_h = Config.HEIGHT // Config.GRID_SIZE
         grid = [[0] * grid_w for _ in range(grid_h)]
-
-        for x in range(grid_w):
-            grid[0][x] = 1
-            grid[grid_h - 1][x] = 1
-        for y in range(grid_h):
-            grid[y][0] = 1
-            grid[y][grid_w - 1] = 1
-
+        self._add_border(grid)
         cx, cy = grid_w // 2, grid_h // 2
-        # Zentrale Festung mit Öffnungen.
+
+        # Vier kleine Basen mit zerstörbaren Fronten und Stahl-Ecken.
+        for sx, sy, mx, my in [(4, 4, 1, 1), (grid_w - 8, 4, -1, 1), (4, grid_h - 7, 1, -1), (grid_w - 8, grid_h - 7, -1, -1)]:
+            self._add_block(grid, sx, sy, 4, 1, "brick")
+            self._add_block(grid, sx, sy + 2, 4, 1, "brick")
+            self._add_block(grid, sx, sy, 1, 3, "steel")
+            self._add_block(grid, sx + 3, sy, 1, 3, "steel")
+            self._add_block(grid, sx + 2 * mx, sy + my, 1, 1, "crate")
+
+        # Zentrales Oktagon mit vier Toren.
+        for x in range(cx - 5, cx + 6):
+            if x not in (cx - 1, cx, cx + 1):
+                grid[cy - 3][x] = "steel"
+                grid[cy + 3][x] = "steel"
         for y in range(cy - 3, cy + 4):
-            for x in range(cx - 3, cx + 4):
-                if abs(x - cx) in (2, 3) or abs(y - cy) in (2, 3):
-                    grid[y][x] = 1
-        self._clear_rect(grid, cx, cy, 1)
+            if y not in (cy - 1, cy, cy + 1):
+                grid[y][cx - 5] = "steel"
+                grid[y][cx + 5] = "steel"
+        for px, py in [(cx - 8, cy - 5), (cx + 7, cy - 5), (cx - 8, cy + 5), (cx + 7, cy + 5)]:
+            self._add_block(grid, px, py, 2, 1, "crate")
 
-        # Diagonale Deckungsinseln.
-        for sx, sy in [(6, 5), (grid_w - 8, 5), (6, grid_h - 8), (grid_w - 8, grid_h - 8)]:
-            for dy in range(3):
-                for dx in range(4):
-                    grid[sy + dy][sx + dx] = 1
+        # Crossfire-Routen bleiben breit und vorhersehbar.
+        for lane_y in (4, cy, grid_h - 5):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (4, cx, grid_w - 5):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
 
-        self._apply_gameplay_safety(grid)
-        return self._grid_to_walls(grid)
+        return self._finish_curated_grid(grid, center_clear=2)
 
     def _generate_islands(self):
-        """Mehrere Wandinseln mit breiten Brückenlinien, weniger klaustrophobisch als Labyrinth."""
+        """Deterministische Insel-Map mit Wandinseln und breiten Brückenlinien."""
         grid_w = Config.WIDTH // Config.GRID_SIZE
         grid_h = Config.HEIGHT // Config.GRID_SIZE
         grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
 
-        for x in range(grid_w):
-            grid[0][x] = 1
-            grid[grid_h - 1][x] = 1
-        for y in range(grid_h):
-            grid[y][0] = 1
-            grid[y][grid_w - 1] = 1
-
-        island_centers = [
-            (grid_w // 4, grid_h // 4), (grid_w // 2, grid_h // 4), (3 * grid_w // 4, grid_h // 4),
-            (grid_w // 4, grid_h // 2), (3 * grid_w // 4, grid_h // 2),
-            (grid_w // 4, 3 * grid_h // 4), (grid_w // 2, 3 * grid_h // 4), (3 * grid_w // 4, 3 * grid_h // 4),
+        island_specs = [
+            (7, 5, 4, 3, "ruin"), (14, 4, 4, 2, "steel"), (22, 5, 4, 3, "ruin"),
+            (6, 11, 5, 3, "ruin"), (21, 11, 5, 3, "ruin"),
+            (7, 17, 4, 3, "ruin"), (14, 18, 4, 2, "steel"), (22, 17, 4, 3, "ruin"),
         ]
-        for cx, cy in island_centers:
-            radius = random.randint(1, 2)
-            for y in range(cy - radius, cy + radius + 1):
-                for x in range(cx - radius - 1, cx + radius + 2):
-                    if 0 < x < grid_w - 1 and 0 < y < grid_h - 1:
-                        if random.random() < 0.72:
-                            grid[y][x] = 1
+        for spec in island_specs:
+            self._add_block(grid, *spec)
 
-        # Breite Brücken / Routen freihalten.
-        for y in [grid_h // 4, grid_h // 2, 3 * grid_h // 4]:
+        # Inseln bekommen klare Öffnungen/Brücken statt random Löchern.
+        for y in (grid_h // 4, grid_h // 2, 3 * grid_h // 4):
             self._carve_line(grid, (1, y), (grid_w - 2, y), width=1)
-        for x in [grid_w // 4, grid_w // 2, 3 * grid_w // 4]:
+        for x in (grid_w // 4, grid_w // 2, 3 * grid_w // 4):
             self._carve_line(grid, (x, 1), (x, grid_h - 2), width=1)
+        for px, py in [(10, 8), (grid_w - 11, 8), (10, grid_h - 9), (grid_w - 11, grid_h - 9),
+                       (5, 9), (grid_w - 8, 9), (5, grid_h - 10), (grid_w - 8, grid_h - 10)]:
+            self._add_block(grid, px, py, 2, 1, "crate")
 
-        self._apply_gameplay_safety(grid)
-        return self._grid_to_walls(grid, brick_heavy=True)
+        return self._finish_curated_grid(grid, center_clear=2)
+
+    def _generate_neon_depot(self):
+        """Neue Map: Container-Depot mit Gassen, Abkürzungen und zerstörbaren Kisten."""
+        grid_w = Config.WIDTH // Config.GRID_SIZE
+        grid_h = Config.HEIGHT // Config.GRID_SIZE
+        grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
+        cx, cy = grid_w // 2, grid_h // 2
+
+        container_rows = [4, 8, 15, 19]
+        for y in container_rows:
+            for sx in (4, 10, 19, 25):
+                self._add_block(grid, sx, y, 4, 1, "container")
+                if y in (8, 15):
+                    self._add_block(grid, sx + 1, y + 1, 2, 1, "crate")
+
+        # Zentraler Umschlagplatz mit vier offenen Zufahrten.
+        for x in range(cx - 4, cx + 5):
+            if x not in (cx - 1, cx, cx + 1):
+                grid[cy - 3][x] = "container"
+                grid[cy + 3][x] = "container"
+        for y in range(cy - 3, cy + 4):
+            if y not in (cy - 1, cy, cy + 1):
+                grid[y][cx - 4] = "crate"
+                grid[y][cx + 4] = "crate"
+
+        # Gassen bewusst breit schneiden.
+        for lane_y in (3, cy, grid_h - 4):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (6, cx, grid_w - 7):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
+        self._carve_line(grid, (cx - 5, cy - 3), (cx - 4, cy - 3), width=0)
+        self._carve_line(grid, (cx + 4, cy - 3), (cx + 5, cy - 3), width=0)
+
+        return self._finish_curated_grid(grid, center_clear=2)
+
+    def _generate_citadel(self):
+        """Neue Map: Festung mit vier Toren, Außenbastionen und zerstörbaren Barrikaden."""
+        grid_w = Config.WIDTH // Config.GRID_SIZE
+        grid_h = Config.HEIGHT // Config.GRID_SIZE
+        grid = [[0] * grid_w for _ in range(grid_h)]
+        self._add_border(grid)
+        cx, cy = grid_w // 2, grid_h // 2
+
+        # Große Festung, aber alle vier Seiten haben breite Tore.
+        for x in range(cx - 8, cx + 9):
+            if x not in (cx - 1, cx, cx + 1):
+                grid[cy - 5][x] = "steel"
+                grid[cy + 5][x] = "steel"
+        for y in range(cy - 5, cy + 6):
+            if y not in (cy - 1, cy, cy + 1):
+                grid[y][cx - 8] = "steel"
+                grid[y][cx + 8] = "steel"
+
+        # Innenhof-Deckung und Außenbastionen.
+        for px, py in [(cx - 3, cy - 2), (cx + 2, cy - 2), (cx - 3, cy + 2), (cx + 2, cy + 2)]:
+            self._add_block(grid, px, py, 2, 1, "barricade")
+        for px, py in [(5, 5), (grid_w - 8, 5), (5, grid_h - 8), (grid_w - 8, grid_h - 8)]:
+            self._add_block(grid, px, py, 3, 3, "tower")
+            self._clear_rect(grid, px + 1, py + 1, 0)
+        for px, py in [(8, cy - 1), (grid_w - 11, cy - 1), (cx - 1, 7), (cx - 1, grid_h - 9)]:
+            self._add_block(grid, px, py, 3, 1, "brick")
+
+        for lane_y in (4, cy, grid_h - 5):
+            self._carve_line(grid, (1, lane_y), (grid_w - 2, lane_y), width=1)
+        for lane_x in (4, cx, grid_w - 5):
+            self._carve_line(grid, (lane_x, 1), (lane_x, grid_h - 2), width=1)
+        for px, py in [(9, 6), (grid_w - 11, 6), (9, grid_h - 7), (grid_w - 11, grid_h - 7),
+                       (6, 9), (grid_w - 8, 9), (6, grid_h - 10), (grid_w - 8, grid_h - 10)]:
+            self._add_block(grid, px, py, 2, 1, "brick")
+
+        return self._finish_curated_grid(grid, center_clear=2)
 
     def _generate_mission_map(self):
         """Handgebaute Tutorial-/Quest-Maps für die drei Missionen."""
@@ -3005,6 +3316,7 @@ class GameManager:
 
         # Level selection
         self.selected_map = "classic"
+        self._map_preview_cache: dict[tuple[str, int, int], pygame.Surface] = {}
 
         # Game mode (Singleplayer standard); Co-op ist ein Add-on, kein eigener Modus.
         self.game_mode = GameMode.HORDE
@@ -3362,8 +3674,8 @@ class GameManager:
                 self._ensure_selected_map_for_mode()
                 maps = self._selectable_map_keys()
                 idx = maps.index(self.selected_map)
-                number_keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6]
-                keypad_keys = [pygame.K_KP1, pygame.K_KP2, pygame.K_KP3, pygame.K_KP4, pygame.K_KP5, pygame.K_KP6]
+                number_keys = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8]
+                keypad_keys = [pygame.K_KP1, pygame.K_KP2, pygame.K_KP3, pygame.K_KP4, pygame.K_KP5, pygame.K_KP6, pygame.K_KP7, pygame.K_KP8]
 
                 if event.key == pygame.K_c:
                     self.coop_enabled = not self.coop_enabled
@@ -3436,48 +3748,38 @@ class GameManager:
                     self._activate_overlay_button(2)
 
     def _spawn_powerup(self) -> None:
-        """Spawnt ein zufälliges Powerup"""
+        """Spawnt ein zufälliges Powerup auf einer wirklich freien Fläche."""
         powerup_types = [Powerup.SHIELD, Powerup.DOUBLE_SHOT, Powerup.REPAIR]
         powerup_type = random.choice(powerup_types)
+        screen_rect = pygame.Rect(0, 0, Config.WIDTH, Config.HEIGHT)
 
-        # Faire Position (mindestens 2 Grid-Zellen Abstand zu Spielern, Eagle, Wänden)
-        max_attempts = 50
-        for _ in range(max_attempts):
-            x = random.randint(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE)
-            y = random.randint(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE)
-
-            # Check Abstand zu Spielern
-            free = True
+        def valid_position(x, y) -> bool:
+            rect = pygame.Rect(x, y, 20, 20)
+            hitbox = rect.inflate(30, 30)
+            if not screen_rect.contains(hitbox):
+                return False
+            if any(hitbox.colliderect(wall.rect) for wall in self.walls):
+                return False
             for player in self.players:
-                dist = math.hypot(x - player.rect.centerx, y - player.rect.centery)
-                if dist < Config.GRID_SIZE * 2:
-                    free = False
-                    break
+                if math.hypot(rect.centerx - player.rect.centerx, rect.centery - player.rect.centery) < Config.GRID_SIZE * 2:
+                    return False
+            if self.eagle and math.hypot(rect.centerx - self.eagle.rect.centerx, rect.centery - self.eagle.rect.centery) < Config.GRID_SIZE * 2:
+                return False
+            return True
 
-            if free:
-                # Check Abstand zu Eagle
-                if self.eagle:
-                    dist = math.hypot(x - self.eagle.rect.centerx, y - self.eagle.rect.centery)
-                    if dist < Config.GRID_SIZE * 2:
-                        free = False
+        # Erst zufällig versuchen, dann deterministisch scannen. Nie bewusst in Wände spawnen.
+        for _ in range(80):
+            x = random.randint(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE - 20)
+            y = random.randint(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE - 20)
+            if valid_position(x, y):
+                self.powerups.append(Powerup(x, y, powerup_type))
+                return
 
-                if free:
-                    # Check Abstand zu Wänden
-                    for wall in self.walls:
-                        if wall.rect.collidepoint((x, y)):
-                            free = False
-                            break
-
-                if free:
-                    powerup = Powerup(x, y, powerup_type)
-                    self.powerups.append(powerup)
+        for y in range(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE - 20, 10):
+            for x in range(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE - 20, 10):
+                if valid_position(x, y):
+                    self.powerups.append(Powerup(x, y, powerup_type))
                     return
-
-        # Falls keine Position gefunden, spawne trotzdem
-        x = random.randint(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE)
-        y = random.randint(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE)
-        powerup = Powerup(x, y, powerup_type)
-        self.powerups.append(powerup)
 
     def _start_game(self) -> None:
         """Startet das Spiel"""
@@ -3943,10 +4245,81 @@ class GameManager:
         pygame.draw.rect(self.screen, color, key_rect, 2, border_radius=10)
         self._draw_text_in_rect(str(key), key_rect.inflate(-8, -8), font_size=30, color=color, bold=True, shadow=False)
 
-        self._draw_text_in_rect(title, (rect.x + 86, rect.y + 12, rect.width - 110, 32),
-                                font_size=31, color=(255, 255, 255), bold=True, align="left", shadow=True)
-        self._draw_text_in_rect(subtitle, (rect.x + 86, rect.y + 47, rect.width - 110, 24),
-                                font_size=22, color=(176, 184, 218), align="left", shadow=False)
+        compact = rect.height < 72
+        title_y = rect.y + (9 if compact else 12)
+        subtitle_y = rect.y + (39 if compact else 47)
+        self._draw_text_in_rect(title, (rect.x + 86, title_y, rect.width - 110, 30 if compact else 32),
+                                font_size=28 if compact else 31, color=(255, 255, 255), bold=True,
+                                align="left", shadow=True)
+        self._draw_text_in_rect(subtitle, (rect.x + 86, subtitle_y, rect.width - 110, 20 if compact else 24),
+                                font_size=19 if compact else 22, color=(176, 184, 218), align="left", shadow=False)
+
+    def _map_preview_surface(self, map_key, width, height):
+        """Rendert eine echte Mini-Map aus dem Generator statt einer Fake-Vorschau."""
+        cache_key = (map_key, width, height)
+        if cache_key in self._map_preview_cache:
+            return self._map_preview_cache[cache_key]
+
+        theme = BackgroundRenderer.THEMES.get(map_key, BackgroundRenderer.THEMES["classic"])
+        surf = pygame.Surface((width, height))
+        surf.fill(theme["tile"])
+        for x in range(0, width, max(1, width // 16)):
+            pygame.draw.line(surf, theme["line"], (x, 0), (x, height), 1)
+        for y in range(0, height, max(1, height // 12)):
+            pygame.draw.line(surf, theme["line"], (0, y), (width, y), 1)
+
+        walls = MapGenerator(map_key, seed=7).generate()
+        scale_x = width / Config.WIDTH
+        scale_y = height / Config.HEIGHT
+        for wall in walls:
+            rect = pygame.Rect(
+                int(wall.rect.x * scale_x),
+                int(wall.rect.y * scale_y),
+                max(1, int(wall.rect.width * scale_x)),
+                max(1, int(wall.rect.height * scale_y)),
+            )
+            color = (174, 182, 194) if wall.wall_type == WallType.STEEL else (176, 104, 52)
+            pygame.draw.rect(surf, color, rect)
+
+        # Spawn-/Basis-Lesbarkeit in der Vorschau.
+        for sx, sy, color in [
+            (90, 90, Config.COLOR_P1),
+            (Config.WIDTH - 90, 90, (255, 110, 90)),
+            (90, Config.HEIGHT - 90, Config.COLOR_P2),
+            (Config.WIDTH - 90, Config.HEIGHT - 90, (255, 110, 90)),
+        ]:
+            pygame.draw.circle(surf, color, (int(sx * scale_x), int(sy * scale_y)), 5)
+        pygame.draw.circle(surf, Config.COLOR_EAGLE, (int((Config.WIDTH // 2) * scale_x), int((Config.HEIGHT - 85) * scale_y)), 6)
+        pygame.draw.rect(surf, theme["accent"], surf.get_rect(), 3, border_radius=6)
+
+        self._map_preview_cache[cache_key] = surf
+        return surf
+
+    def _map_trait_chips(self, map_key):
+        return {
+            "classic": ("Balanced", "City", "Medium Cover"),
+            "industrial": ("Wide Lanes", "Steel", "Reactor"),
+            "desert": ("Flanks", "Brick Heavy", "Open Sight"),
+            "arena": ("Fast", "Low Cover", "Neon"),
+            "crossfire": ("4 Bases", "Hotzone", "Tactical"),
+            "islands": ("Bridges", "Clusters", "Medium Cover"),
+            "depot": ("New", "Containers", "Shortcuts"),
+            "citadel": ("New", "Fortress", "Gates"),
+            "mission_1": ("Story", "Tutorial", "Easy"),
+            "mission_2": ("Story", "Convoy", "Light"),
+            "mission_3": ("Story", "Finale", "Medium"),
+        }.get(map_key, ("Balanced", "Arena", "Cover"))
+
+    def _draw_trait_chips(self, labels, x, y, color) -> None:
+        chip_font = pygame.font.SysFont(None, 19, bold=True)
+        cursor_x = x
+        for label in labels:
+            rendered = chip_font.render(label.upper(), True, color)
+            rect = pygame.Rect(cursor_x, y, rendered.get_width() + 22, 26)
+            pygame.draw.rect(self.screen, (12, 16, 30), rect, border_radius=12)
+            pygame.draw.rect(self.screen, color, rect, 1, border_radius=12)
+            self.screen.blit(rendered, (rect.x + 11, rect.y + 6))
+            cursor_x += rect.width + 10
 
     def _main_menu_layout(self):
         box_width = 820
@@ -4157,7 +4530,7 @@ class GameManager:
                                selected=False, hovered=difficulty_rect.collidepoint(mouse_pos))
 
         hint_rect = pygame.Rect(panel_rect.x + 50, panel_rect.bottom - 76, panel_rect.width - 100, 46)
-        self._draw_text_in_rect("↑/↓ Modus  •  C Co-op  •  D Leicht/Mittel/Schwer/Mixed  •  Enter startet Auswahl",
+        self._draw_text_in_rect("Up/Down Modus  •  C Co-op  •  D Leicht/Mittel/Schwer/Mixed  •  Enter startet Auswahl",
                                 hint_rect, font_size=23, color=(168, 176, 214), shadow=False)
 
         footer_font = pygame.font.SysFont(None, 20)
@@ -4187,48 +4560,22 @@ class GameManager:
                                 (box_x + 50, box_y + 92, box_width - 100, 32),
                                 font_size=24, color=(168, 178, 224), shadow=False)
 
-        preview_panel = preview_rect.inflate(24, 118)
+        preview_panel = pygame.Rect(preview_rect.x - 12, preview_rect.y - 36, preview_rect.width + 24, preview_rect.height + 156)
         pygame.draw.rect(self.screen, (9, 12, 24), preview_panel, border_radius=14)
         pygame.draw.rect(self.screen, (74, 88, 140), preview_panel, 2, border_radius=14)
         self._draw_text_in_rect("Taktische Vorschau", (preview_panel.x + 18, preview_panel.y + 14, preview_panel.width - 36, 28),
                                 font_size=24, color=(180, 190, 235), bold=True, shadow=False)
 
-        preview_grid_w = 32
-        preview_grid_h = 20
-        cell_w = max(1, preview_rect.width // preview_grid_w)
-        cell_h = max(1, preview_rect.height // preview_grid_h)
-        map_keys = self._selectable_map_keys()
-        map_idx = map_keys.index(self.selected_map)
         map_conf = Config.MAPS[self.selected_map]
         accent = map_conf.get("color", (255, 215, 0))
-        for py in range(preview_grid_h):
-            for px in range(preview_grid_w):
-                border = px in (0, preview_grid_w - 1) or py in (0, preview_grid_h - 1)
-                lane = px in (preview_grid_w // 4, preview_grid_w // 2, 3 * preview_grid_w // 4) or py in (preview_grid_h // 4, preview_grid_h // 2, 3 * preview_grid_h // 4)
-                seed = (px * 17 + py * 31 + map_idx * 53) % 100
-                if border:
-                    cell_color = Config.COLOR_STEEL
-                elif self.selected_map == "arena":
-                    cell_color = Config.COLOR_STEEL if seed < 14 and not lane else (25, 30, 44)
-                elif self.selected_map == "crossfire":
-                    centerish = abs(px - preview_grid_w // 2) < 4 and abs(py - preview_grid_h // 2) < 4
-                    cell_color = Config.COLOR_STEEL if centerish and not lane else (25, 30, 44)
-                elif self.selected_map == "islands":
-                    cell_color = Config.COLOR_BRICK if seed < 28 and not lane else (25, 30, 44)
-                elif self.selected_map == "industrial":
-                    cell_color = Config.COLOR_STEEL if seed < 45 and not lane else (25, 30, 44)
-                elif self.selected_map == "desert":
-                    cell_color = Config.COLOR_BRICK if seed < 58 and not lane else (32, 26, 18)
-                else:
-                    cell_color = Config.COLOR_BRICK if seed < 36 and not lane else (25, 30, 44)
-                pygame.draw.rect(self.screen, cell_color,
-                                 (preview_rect.x + px * cell_w, preview_rect.y + py * cell_h, cell_w, cell_h))
-
+        self.screen.blit(self._map_preview_surface(self.selected_map, preview_rect.width, preview_rect.height), preview_rect.topleft)
         pygame.draw.rect(self.screen, accent, preview_rect, 4, border_radius=6)
         self._draw_text_in_rect(map_conf["name"], (preview_panel.x + 22, preview_rect.bottom + 18, preview_panel.width - 44, 34),
                                 font_size=32, color=accent, bold=True, align="left")
         self._draw_text_in_rect(map_conf.get("desc", ""), (preview_panel.x + 22, preview_rect.bottom + 54, preview_panel.width - 44, 28),
                                 font_size=23, color=(205, 210, 236), align="left", shadow=False)
+        self._draw_trait_chips(self._map_trait_chips(self.selected_map), preview_panel.x + 22,
+                               preview_rect.bottom + 88, accent)
 
         for i, (map_key, rect) in enumerate(cards):
             conf = Config.MAPS[map_key]
@@ -4253,7 +4600,7 @@ class GameManager:
     def _draw_game(self) -> None:
         """Zeichnet Gameplay"""
         # Hintergrund zeichnen
-        self.background.draw(self.screen)
+        self.background.draw(self.screen, self.selected_map)
 
         # Draw Eagle
         if self.eagle:
@@ -4329,264 +4676,207 @@ class GameManager:
             self.screen.blit(rendered, (panel.x + 140, y))
             y += 30
 
+    def _draw_glass_panel(self, rect, border_color=(92, 112, 180), fill=(8, 12, 24, 158), radius=14) -> None:
+        """Sauberes HUD-Panel mit transparenter Füllung, Rand und Top-Highlight."""
+        rect = pygame.Rect(rect)
+        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+        pygame.draw.rect(panel, fill, panel.get_rect(), border_radius=radius)
+        pygame.draw.rect(panel, (*border_color, 205), panel.get_rect(), 2, border_radius=radius)
+        pygame.draw.line(panel, (255, 255, 255, 32), (12, 3), (rect.width - 12, 3), 1)
+        self.screen.blit(panel, rect.topleft)
+
+    def _draw_meter(self, rect, ratio, color, back=(24, 28, 43), label=None) -> None:
+        """Kompakter Progress-/Health-Balken mit optionalem Label."""
+        rect = pygame.Rect(rect)
+        ratio = max(0.0, min(1.0, ratio))
+        pygame.draw.rect(self.screen, back, rect, border_radius=5)
+        fill_rect = pygame.Rect(rect.x, rect.y, int(rect.width * ratio), rect.height)
+        if fill_rect.width > 0:
+            pygame.draw.rect(self.screen, color, fill_rect, border_radius=5)
+        pygame.draw.rect(self.screen, (96, 108, 150), rect, 1, border_radius=5)
+        if label:
+            font = pygame.font.SysFont(None, 17, bold=True)
+            rendered = font.render(label, True, (236, 239, 255))
+            self.screen.blit(rendered, (rect.centerx - rendered.get_width() // 2, rect.centery - rendered.get_height() // 2))
+
     def _draw_hud_panel(self, x, y, width, height, title=None) -> None:
-        """Zeichnet ein HUD-Panel mit Hintergrund und Titel"""
-        # Panel-Hintergrund mit Transparenz
-        panel = pygame.Surface((width, height), pygame.SRCALPHA)
-        panel.fill((0, 0, 0, 100))
-        self.screen.blit(panel, (x, y))
-
-        # Panel-Rahmen
-        pygame.draw.rect(self.screen, (80, 80, 120), (x, y, width, height), 2, border_radius=5)
-
-        # Titel
+        """Abwärtskompatibler Wrapper für ältere HUD-Aufrufe."""
+        self._draw_glass_panel((x, y, width, height))
         if title:
-            title_font = pygame.font.SysFont(None, 22, bold=True)
-            title_rendered = title_font.render(title, True, (180, 180, 220))
-            self.screen.blit(title_rendered, (x + 10, y + 8))
+            title_font = pygame.font.SysFont(None, 21, bold=True)
+            title_rendered = title_font.render(title, True, (190, 202, 245))
+            self.screen.blit(title_rendered, (x + 12, y + 9))
 
     def _draw_ui(self) -> None:
-        """Verbessertes HUD mit Panels und Lautstärkeregler"""
+        """Aufgeräumtes Gameplay-HUD: klare Hierarchie, keine Emoji-/Text-Überlappungen."""
         tick = pygame.time.get_ticks() / 1000
-
-        # === LINKES HUD PANEL ===
-        panel_width = 220
-        panel_height = 120
-        panel_x = 15
-        panel_y = 15
-
-        self._draw_hud_panel(panel_x, panel_y, panel_width, panel_height, "MISSION STATUS")
-
-        # Team-/Solo-Score-Summary
-        score_y = panel_y + 35
-        score_font = pygame.font.SysFont(None, 24, bold=True)
+        accent = Config.MAPS.get(self.selected_map, Config.MAPS["classic"]).get("color", (255, 220, 60))
         total_score = sum(p.score for p in self.players)
-        score_text = score_font.render(f"Team Score: {total_score}", True, (255, 225, 120))
-        self.screen.blit(score_text, (panel_x + 15, score_y))
-
-        # Modus / Wave
-        wave_font = pygame.font.SysFont(None, 24)
-        if self.wave_manager:
-            wave_text = f"Wave: {self.wave_manager.current_wave}/{self.wave_manager.total_waves}"
-            wave_rendered = wave_font.render(wave_text, True, Config.COLOR_P2)
-            self.screen.blit(wave_rendered, (panel_x + 15, score_y + 35))
-        else:
-            mode_text = self.mission if self.game_mode == GameMode.MISSIONS else self._mode_label()
-            mode_rendered = wave_font.render(mode_text[:24], True, Config.COLOR_P2)
-            self.screen.blit(mode_rendered, (panel_x + 15, score_y + 35))
-
-        # Time Limit
         time_remaining = max(0, self.time_limit - (self.game_time // 60))
-        time_color = Config.COLOR_P1 if time_remaining > 60 else Config.COLOR_ENEMY
-        time_text = f"Time: {time_remaining}s"
-        time_font = pygame.font.SysFont(None, 24, bold=True)
-        time_rendered = time_font.render(time_text, True, time_color)
-        self.screen.blit(time_rendered, (panel_x + 15, score_y + 65))
+        time_color = (255, 225, 90) if time_remaining > 60 else (255, 95, 95)
 
-        # === RECHTES HUD PANEL (Spieler-Info) ===
-        player_panel_x = Config.WIDTH - 220
-        player_panel_y = 15
-        player_panel_height = 125 + len(self.players) * 54
+        # === ZENTRALES OBJECTIVE-RIBBON ===
+        objective_panel = pygame.Rect(Config.WIDTH // 2 - 360, 18, 720, 86)
+        self._draw_glass_panel(objective_panel, border_color=accent, fill=(7, 10, 22, 172), radius=16)
+        if self.wave_manager:
+            objective = "HORDE DEFENSE"
+            detail = f"Wave {self.wave_manager.current_wave}/{self.wave_manager.total_waves}   Enemies {len(self.enemies)}   {self._coop_label()}"
+            progress = self.wave_manager.current_wave / max(1, self.wave_manager.total_waves)
+            progress_label = f"WAVE {self.wave_manager.current_wave} / {self.wave_manager.total_waves}"
+        elif self.game_mode == GameMode.FFA:
+            alive = len([p for p in self.players if p.lives > 0]) + len(self.enemies)
+            objective = "FREE FOR ALL"
+            detail = f"Last team standing   Tanks alive {alive}   {self._coop_label()}"
+            progress = max(0.0, 1.0 - len(self.enemies) / max(1, Config.FFA_TOTAL_TANKS - len(self.players)))
+            progress_label = "ARENA CONTROL"
+        else:
+            mission_data = Config.MISSION_DATA.get(self.selected_map, Config.MISSION_DATA["mission_1"])
+            total_enemies = max(1, len(mission_data["enemies"]))
+            objective = mission_data["title"].upper()
+            detail = f"{mission_data['difficulty']}   Enemies left {len(self.enemies)}   {self._coop_label()}"
+            progress = max(0.0, 1.0 - len(self.enemies) / total_enemies)
+            progress_label = "MISSION PROGRESS"
 
-        self._draw_hud_panel(player_panel_x, player_panel_y, panel_width, player_panel_height, "PLAYER STATUS")
+        self._draw_text_in_rect(objective, (objective_panel.x + 24, objective_panel.y + 12, objective_panel.width - 48, 28),
+                                font_size=31, color=(255, 255, 255), bold=True, shadow=False)
+        self._draw_text_in_rect(detail, (objective_panel.x + 24, objective_panel.y + 40, objective_panel.width - 48, 24),
+                                font_size=22, color=(190, 202, 242), shadow=False)
+        self._draw_meter((objective_panel.x + 24, objective_panel.bottom - 22, objective_panel.width - 48, 13),
+                         progress, accent, label=progress_label)
 
-        # === LAUTSTÄRKESLIDER (unten rechts) ===
+        # === LINKES PLAYER-/SCORE-PANEL ===
+        player_panel = pygame.Rect(18, 18, 294, 74 + max(1, len(self.players)) * 78)
+        self._draw_glass_panel(player_panel, border_color=(92, 128, 210), fill=(7, 10, 22, 160), radius=14)
+        header_font = pygame.font.SysFont(None, 22, bold=True)
+        self.screen.blit(header_font.render("SQUAD", True, (190, 202, 245)), (player_panel.x + 16, player_panel.y + 12))
+        score_font = pygame.font.SysFont(None, 28, bold=True)
+        score_rendered = score_font.render(f"{total_score:05d}", True, (255, 225, 110))
+        self.screen.blit(score_rendered, (player_panel.right - score_rendered.get_width() - 16, player_panel.y + 8))
+
+        card_y = player_panel.y + 46
+        for player in self.players:
+            card = pygame.Rect(player_panel.x + 12, card_y, player_panel.width - 24, 66)
+            pygame.draw.rect(self.screen, (14, 18, 32), card, border_radius=10)
+            pygame.draw.rect(self.screen, player.color, card, 2, border_radius=10)
+            self._draw_text_in_rect(f"P{player.player_id}", (card.x + 12, card.y + 8, 38, 22),
+                                    font_size=24, color=player.color, bold=True, shadow=False)
+            self._draw_text_in_rect(f"Lives {player.lives}", (card.x + 58, card.y + 7, 78, 20),
+                                    font_size=19, color=(230, 234, 250), align="left", shadow=False)
+            self._draw_text_in_rect(f"Score {player.score}", (card.right - 112, card.y + 7, 96, 20),
+                                    font_size=19, color=(230, 234, 250), align="right", shadow=False)
+            hp_ratio = player.health / max(1, Config.MAX_LIVES * 2)
+            self._draw_meter((card.x + 58, card.y + 34, card.width - 74, 10), hp_ratio, player.color,
+                             label=f"HP {player.health}/{Config.MAX_LIVES * 2}")
+            status = []
+            if player.shield_charges > 0:
+                status.append(f"Shield {player.shield_charges}")
+            if player.double_shot_active:
+                blink = "ON" if int(tick * 4) % 2 == 0 else "ACTIVE"
+                status.append(f"2x Shot {blink}")
+            if player.invulnerable:
+                status.append("Invulnerable")
+            status_text = "  |  ".join(status) if status else "Ready"
+            self._draw_text_in_rect(status_text, (card.x + 58, card.y + 48, card.width - 74, 16),
+                                    font_size=16, color=(155, 168, 210), align="left", shadow=False)
+            card_y += 76
+
+        # === RECHTES TAKTIK-PANEL ===
+        tactical = pygame.Rect(Config.WIDTH - 310, 18, 292, 174)
+        self._draw_glass_panel(tactical, border_color=accent, fill=(7, 10, 22, 160), radius=14)
+        self.screen.blit(header_font.render("TACTICAL", True, (190, 202, 245)), (tactical.x + 16, tactical.y + 12))
+        row_font = pygame.font.SysFont(None, 20)
+        rows = [
+            ("Map", Config.MAPS[self.selected_map]["name"]),
+            ("Mode", self._mode_label()),
+            ("Enemies", str(len(self.enemies))),
+            ("Powerups", str(len(self.powerups))),
+            ("Time", f"{time_remaining}s"),
+        ]
+        row_y = tactical.y + 42
+        for label, value in rows:
+            self.screen.blit(row_font.render(label.upper(), True, (128, 142, 188)), (tactical.x + 16, row_y))
+            value_rendered = row_font.render(value, True, (236, 239, 255))
+            self.screen.blit(value_rendered, (tactical.right - value_rendered.get_width() - 16, row_y))
+            row_y += 23
+        self._draw_meter((tactical.x + 16, tactical.bottom - 18, tactical.width - 32, 8),
+                         time_remaining / max(1, self.time_limit), time_color)
+
+        # === BASIS-STATUS UND KOMMANDO-LEISTE ===
+        if self.eagle:
+            eagle_ok = self.eagle.state == EagleState.PROTECTED
+            eagle_color = Config.COLOR_EAGLE if eagle_ok else Config.COLOR_ENEMY
+            eagle_text = "EAGLE BASE SECURE" if eagle_ok else "EAGLE BASE CRITICAL"
+            eagle_rect = pygame.Rect(Config.WIDTH // 2 - 170, Config.HEIGHT - 86, 340, 34)
+            self._draw_glass_panel(eagle_rect, border_color=eagle_color, fill=(8, 10, 18, 155), radius=13)
+            self._draw_text_in_rect(eagle_text, eagle_rect.inflate(-16, -6), font_size=22,
+                                    color=eagle_color, bold=True, shadow=False)
+
+        strip = pygame.Rect(Config.WIDTH // 2 - 470, Config.HEIGHT - 42, 940, 30)
+        self._draw_glass_panel(strip, border_color=(76, 86, 130), fill=(4, 6, 13, 138), radius=10)
+        controls = "ESC/P Pause   WASD Move   Space Fire   V/C Music   B/N SFX   M Mute   F Fullscreen"
+        self._draw_text_in_rect(controls, strip.inflate(-18, -4), font_size=18,
+                                color=(154, 166, 210), shadow=False)
+
         self._draw_volume_sliders()
 
-        # Spieler-Infos
-        info_y = player_panel_y + 35
-        for player in self.players:
-            player_font = pygame.font.SysFont(None, 24, bold=True)
-            p_text = player_font.render(f"P{player.player_id}", True, player.color)
-            self.screen.blit(p_text, (player_panel_x + 15, info_y))
+    def _volume_slider_geometry(self):
+        panel = pygame.Rect(Config.WIDTH - 286, Config.HEIGHT - 134, 268, 82)
+        music_bar = pygame.Rect(panel.x + 82, panel.y + 24, 132, 10)
+        sfx_bar = pygame.Rect(panel.x + 82, panel.y + 52, 132, 10)
+        return panel, music_bar, sfx_bar
 
-            # Lives mit Icon + playerbezogener Score
-            lives_text = "♥" * player.lives
-            lives_font = pygame.font.SysFont(None, 20)
-            lives_rendered = lives_font.render(lives_text, True, player.color)
-            self.screen.blit(lives_rendered, (player_panel_x + 70, info_y + 2))
-
-            score_line = lives_font.render(f"Score {player.score}", True, (220, 220, 235))
-            self.screen.blit(score_line, (player_panel_x + 15, info_y + 22))
-            info_y += 48
-
-            # Shield-Indikator
-            if player.shield_charges > 0:
-                shield_text = f"🛡️ Shield: {player.shield_charges}"
-                shield_font = pygame.font.SysFont(None, 20)
-                shield_rendered = shield_font.render(shield_text, True, (0, 255, 255))
-                self.screen.blit(shield_rendered, (player_panel_x + 15, info_y))
-                info_y += 24
-
-            # Double Shot-Indikator
-            if player.double_shot_active:
-                ds_pulse = int(50 * math.sin(tick * 5))
-                ds_color = (min(255, 255 + ds_pulse), min(255, 255 + ds_pulse), 0)
-                ds_text = "⚡ DOUBLE SHOT ACTIVE"
-                ds_font = pygame.font.SysFont(None, 20, bold=True)
-                ds_rendered = ds_font.render(ds_text, True, ds_color)
-                self.screen.blit(ds_rendered, (player_panel_x + 15, info_y))
-                info_y += 24
-
-        # === UNTERE STATUSLEISTE ===
-        status_bar_height = 40
-        status_bar_y = Config.HEIGHT - status_bar_height - 5
-
-        # Status-Panel
-        status_panel = pygame.Surface((Config.WIDTH, status_bar_height), pygame.SRCALPHA)
-        status_panel.fill((0, 0, 0, 80))
-        self.screen.blit(status_panel, (0, status_bar_y))
-        pygame.draw.line(self.screen, (80, 80, 120), (0, status_bar_y), (Config.WIDTH, status_bar_y), 2)
-
-        # Eagle Status
-        if self.eagle:
-            if self.eagle.state == EagleState.PROTECTED:
-                eagle_icon = "🦅"
-                eagle_text = "EAGLE PROTECTED"
-                eagle_color = Config.COLOR_EAGLE
-            else:
-                eagle_icon = "⚠️"
-                eagle_text = "EAGLE UNDER ATTACK"
-                eagle_color = Config.COLOR_ENEMY
-
-            eagle_font = pygame.font.SysFont(None, 24, bold=True)
-            eagle_rendered = eagle_font.render(f"{eagle_icon} {eagle_text}", True, eagle_color)
-            self.screen.blit(eagle_rendered, (Config.WIDTH//2 - eagle_rendered.get_width()//2, status_bar_y + 10))
-
-        # Lautstärkeregler-Hinweis
-        vol_font = pygame.font.SysFont(None, 16)
-        vol_text = vol_font.render("V/C: Musik  B/N: SFX  M: Mute", True, (150, 150, 200))
-        self.screen.blit(vol_text, (Config.WIDTH - vol_text.get_width() - 15, status_bar_y + 5))
-
-        # Pause-Hinweis
-        pause_font = pygame.font.SysFont(None, 18)
-        pause_rendered = pause_font.render("[ESC] Pause", True, (120, 120, 160))
-        self.screen.blit(pause_rendered, (Config.WIDTH - pause_rendered.get_width() - 15, status_bar_y + 12))
+    def _draw_volume_bar(self, label, rect, value, color) -> None:
+        font = pygame.font.SysFont(None, 17, bold=True)
+        pct_font = pygame.font.SysFont(None, 16)
+        label_rendered = font.render(label, True, (190, 202, 245))
+        self.screen.blit(label_rendered, (rect.x - 66, rect.y - 3))
+        pygame.draw.rect(self.screen, (25, 29, 45), rect, border_radius=5)
+        fill = pygame.Rect(rect.x, rect.y, int(rect.width * value), rect.height)
+        if fill.width > 0:
+            pygame.draw.rect(self.screen, color, fill, border_radius=5)
+        pygame.draw.rect(self.screen, (92, 104, 150), rect, 1, border_radius=5)
+        pct = pct_font.render(f"{int(value * 100)}%", True, (214, 220, 246))
+        self.screen.blit(pct, (rect.right + 10, rect.y - 3))
 
     def _draw_volume_sliders(self) -> None:
-        """Zeichnet Lautstärkeregler für Musik und SFX (unten rechts)"""
-        slider_width = Config.VOLUME_SLIDER_WIDTH
-        slider_height = Config.VOLUME_SLIDER_HEIGHT
-        margin = 10
-
-        # Panel-Hintergrund
-        panel_x = Config.WIDTH - slider_width - margin * 2 - 15
-        panel_y = Config.HEIGHT - 85
-        panel_w = slider_width + margin * 2
-        panel_h = 80
-
-        panel = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
-        panel.fill((0, 0, 0, 80))
-        self.screen.blit(panel, (panel_x, panel_y))
-        pygame.draw.rect(self.screen, (80, 80, 120), (panel_x, panel_y, panel_w, panel_h), 2, border_radius=5)
-
-        # Label-Font
-        label_font = pygame.font.SysFont(None, 16, bold=True)
-        slider_font = pygame.font.SysFont(None, 14)
-
-        # Musik-Slider
-        music_label = label_font.render("MUSIC", True, (200, 200, 255))
-        self.screen.blit(music_label, (panel_x + margin, panel_y + margin))
-
-        # Musik-Slider-Balken
-        bar_x = panel_x + margin
-        bar_y = panel_y + margin + 15
-        bar_w = slider_width
-        bar_h = slider_height - 6
-
-        # Hintergrund
-        pygame.draw.rect(self.screen, (40, 40, 60), (bar_x, bar_y, bar_w, bar_h), border_radius=3)
-
-        # Füllung Musik
-        music_fill = int(bar_w * self.sound_manager.get_music_volume())
-        music_rect = pygame.Rect(bar_x, bar_y, music_fill, bar_h)
-        pygame.draw.rect(self.screen, (100, 200, 255), music_rect, border_radius=3)
-
-        # Musik-Icon + Prozent
-        music_icon = slider_font.render("♪", True, (255, 255, 100))
-        self.screen.blit(music_icon, (bar_x + bar_w + 5, bar_y))
-        music_pct = slider_font.render(f"{int(self.sound_manager.get_music_volume() * 100)}%", True, (200, 200, 255))
-        self.screen.blit(music_pct, (bar_x + bar_w + 25, bar_y))
-
-        # SFX-Slider
-        sfx_label = label_font.render("SFX", True, (200, 255, 200))
-        self.screen.blit(sfx_label, (panel_x + margin, panel_y + margin + 35))
-
-        # SFX-Slider-Balken
-        sfx_bar_y = bar_y + 25
-        sfx_fill = int(bar_w * self.sound_manager.get_sfx_volume())
-        sfx_rect = pygame.Rect(bar_x, sfx_bar_y, sfx_fill, bar_h)
-        pygame.draw.rect(self.screen, (40, 40, 60), (bar_x, sfx_bar_y, bar_w, bar_h), border_radius=3)
-        pygame.draw.rect(self.screen, (100, 255, 100), sfx_rect, border_radius=3)
-
-        # SFX-Icon + Prozent
-        sfx_icon = slider_font.render("♫", True, (255, 255, 100))
-        self.screen.blit(sfx_icon, (bar_x + bar_w + 5, sfx_bar_y))
-        sfx_pct = slider_font.render(f"{int(self.sound_manager.get_sfx_volume() * 100)}%", True, (200, 255, 200))
-        self.screen.blit(sfx_pct, (bar_x + bar_w + 25, sfx_bar_y))
+        """Kompakte Audio-Controls über der unteren Kommando-Leiste."""
+        panel, music_bar, sfx_bar = self._volume_slider_geometry()
+        self._draw_glass_panel(panel, border_color=(76, 104, 160), fill=(4, 6, 13, 150), radius=12)
+        title = pygame.font.SysFont(None, 18, bold=True).render("AUDIO", True, (154, 166, 210))
+        self.screen.blit(title, (panel.x + 14, panel.y + 8))
+        self._draw_volume_bar("MUSIC", music_bar, self.sound_manager.get_music_volume(), (95, 195, 255))
+        self._draw_volume_bar("SFX", sfx_bar, self.sound_manager.get_sfx_volume(), (105, 245, 135))
 
     def _handle_volume_slider_click(self, mouse_pos) -> None:
-        """Behandelt Klick auf Lautstärkeregler"""
-        slider_width = Config.VOLUME_SLIDER_WIDTH
-        margin = 10
-
-        panel_x = Config.WIDTH - slider_width - margin * 2 - 15
-        panel_y = Config.HEIGHT - 85
-
-        # Slider-Positionen
-        bar_x = panel_x + margin
-        bar_y = panel_y + margin + 15
-        bar_w = slider_width
-        bar_h = Config.VOLUME_SLIDER_HEIGHT - 6
-
-        sfx_bar_y = bar_y + 25
-
+        """Behandelt Klick auf die Audio-Balken, inklusive rechter/unten Kante."""
+        _panel, music_bar, sfx_bar = self._volume_slider_geometry()
         x, y = mouse_pos
 
-        # Musik-Slider (oberer Balken)
-        if (bar_x <= x <= bar_x + bar_w and
-            bar_y <= y <= bar_y + bar_h):
-            ratio = (x - bar_x) / bar_w
-            self.sound_manager.set_music_volume(ratio)
+        def inside(bar) -> bool:
+            return bar.left <= x <= bar.right and bar.top <= y <= bar.bottom
 
-        # SFX-Slider (unterer Balken)
-        if (bar_x <= x <= bar_x + bar_w and
-            sfx_bar_y <= y <= sfx_bar_y + bar_h):
-            ratio = (x - bar_x) / bar_w
+        if inside(music_bar):
+            ratio = max(0.0, min(1.0, (x - music_bar.x) / music_bar.width))
+            self.sound_manager.set_music_volume(ratio)
+        if inside(sfx_bar):
+            ratio = max(0.0, min(1.0, (x - sfx_bar.x) / sfx_bar.width))
             self.sound_manager.set_sfx_volume(ratio)
 
     def _handle_volume_slider_drag(self, mouse_pos) -> None:
-        """Behandelt Drag auf Lautstärkeregler"""
-        slider_width = Config.VOLUME_SLIDER_WIDTH
-        margin = 10
-
-        panel_x = Config.WIDTH - slider_width - margin * 2 - 15
-        panel_y = Config.HEIGHT - 85
-
-        bar_x = panel_x + margin
-        bar_y = panel_y + margin + 15
-        bar_w = slider_width
-        bar_h = Config.VOLUME_SLIDER_HEIGHT - 6
-
-        sfx_bar_y = bar_y + 25
-
+        """Behandelt Drag auf die Audio-Balken, inklusive rechter/unten Kante."""
+        if not pygame.mouse.get_pressed()[0]:
+            return
+        _panel, music_bar, sfx_bar = self._volume_slider_geometry()
         x, y = mouse_pos
 
-        # Nur bei gedrückter linker Maustaste
-        mouse_buttons = pygame.mouse.get_pressed()
-        if not mouse_buttons[0]:
-            return
+        def inside(bar) -> bool:
+            return bar.left <= x <= bar.right and bar.top <= y <= bar.bottom
 
-        # Musik-Slider
-        if (bar_x <= x <= bar_x + bar_w and
-            bar_y <= y <= bar_y + bar_h):
-            ratio = max(0.0, min(1.0, (x - bar_x) / bar_w))
+        if inside(music_bar):
+            ratio = max(0.0, min(1.0, (x - music_bar.x) / music_bar.width))
             self.sound_manager.set_music_volume(ratio)
-
-        # SFX-Slider
-        if (bar_x <= x <= bar_x + bar_w and
-            sfx_bar_y <= y <= sfx_bar_y + bar_h):
-            ratio = max(0.0, min(1.0, (x - bar_x) / bar_w))
+        if inside(sfx_bar):
+            ratio = max(0.0, min(1.0, (x - sfx_bar.x) / sfx_bar.width))
             self.sound_manager.set_sfx_volume(ratio)
 
     def _draw_overlay(self, title, subtitle=None, buttons=None) -> None:
@@ -4641,7 +4931,7 @@ class GameManager:
                 self._draw_text_in_rect(text, (rect.x + 116, rect.y + 10, rect.width - 136, rect.height - 20),
                                         font_size=29, color=(255, 255, 255), bold=True, align="left")
 
-            self._draw_text_in_rect("↑/↓ wählen  •  Enter/Space bestätigen  •  Touch/Klick direkt",
+            self._draw_text_in_rect("Up/Down wählen  •  Enter/Space bestätigen  •  Touch/Klick direkt",
                                     (panel_rect.x + 40, panel_rect.bottom - 44, panel_rect.width - 80, 26),
                                     font_size=21, color=(150, 160, 202), shadow=False)
 
