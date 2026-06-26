@@ -139,7 +139,11 @@ class Config:
     # Wave Settings
     TOTAL_WAVES = 10
     BOSS_WAVE = 10  # Boss-Welle am Ende
-    TIME_LIMIT = 300  # Sekunden (5 Minuten)
+    TIME_LIMIT = 300  # Sekunden (5 Minuten) für Horde/Missionen
+    FFA_TIME_LIMIT = 600  # Sekunden (10 Minuten) für längere Deathmatches
+    EAGLE_MAX_HEALTH = 5
+    EAGLE_HIT_INVULNERABILITY_FRAMES = 45
+    EAGLE_WAVE_REPAIR = 1
 
     # Respawn Settings
     RESPAWN_COOLDOWN = 3  # Sekunden
@@ -636,6 +640,40 @@ class Eagle(GameObject):
     def __init__(self, x, y) -> None:
         super().__init__(x, y, 20, 20, Config.COLOR_EAGLE)
         self.state = EagleState.PROTECTED
+        self.max_health = Config.EAGLE_MAX_HEALTH
+        self.health = self.max_health
+        self.hit_cooldown = 0
+        self.hit_flash_frames = 0
+
+    def update(self) -> None:
+        """Reduziert Treffer-Feedback und kurze Unverwundbarkeit nach einem Einschlag."""
+        if self.hit_cooldown > 0:
+            self.hit_cooldown -= 1
+        if self.hit_flash_frames > 0:
+            self.hit_flash_frames -= 1
+
+    def take_damage(self, amount=1):
+        """Beschädigt die Basis; gibt 'blocked', 'damaged' oder 'destroyed' zurück."""
+        if self.state == EagleState.HIT:
+            return "destroyed"
+        if self.hit_cooldown > 0:
+            return "blocked"
+
+        self.health = max(0, self.health - amount)
+        self.hit_flash_frames = Config.EAGLE_HIT_INVULNERABILITY_FRAMES
+        if self.health <= 0:
+            self.state = EagleState.HIT
+            self.hit_cooldown = 0
+            return "destroyed"
+
+        self.hit_cooldown = Config.EAGLE_HIT_INVULNERABILITY_FRAMES
+        return "damaged"
+
+    def repair(self, amount) -> None:
+        """Repariert die Basis zwischen Horde-Wellen, aber nicht nach Zerstörung."""
+        if self.state != EagleState.PROTECTED:
+            return
+        self.health = min(self.max_health, self.health + amount)
 
     def draw_adler(self, surface) -> None:
         """Zeichnet den Adler mit atmosphärischem Glow und animiertem Schutzring"""
@@ -653,6 +691,7 @@ class Eagle(GameObject):
             return
 
         cx, cy = self.rect.centerx, self.rect.centery
+        base_color = Config.COLOR_EAGLE if self.health > self.max_health * 0.4 else (255, 120, 70)
 
         # Atmosphärischer Glow
         glow_surf = pygame.Surface((60, 60), pygame.SRCALPHA)
@@ -671,7 +710,7 @@ class Eagle(GameObject):
             (cx + wing_size, cy - wing_size)
         ])
         # Flügel (heller)
-        pygame.draw.polygon(surface, Config.COLOR_EAGLE, [
+        pygame.draw.polygon(surface, base_color, [
             (cx, cy), (cx - wing_size + 2, cy - wing_size + 2), (cx - wing_size * 2 + 2, cy),
             (cx - wing_size + 2, cy + wing_size - 2), (cx, cy + wing_size * 2 - 2),
             (cx + wing_size - 2, cy + wing_size - 2), (cx + wing_size * 2 - 2, cy),
@@ -680,7 +719,7 @@ class Eagle(GameObject):
 
         # Körper mit Glanzpunkt
         pygame.draw.circle(surface, (200, 180, 0), (cx, cy), 8)
-        pygame.draw.circle(surface, Config.COLOR_EAGLE, (cx, cy), 7)
+        pygame.draw.circle(surface, base_color, (cx, cy), 7)
         pygame.draw.circle(surface, (255, 255, 200), (cx - 2, cy - 2), 3)
 
         # Animierte Schutzringe
@@ -689,6 +728,12 @@ class Eagle(GameObject):
         pygame.draw.circle(surface, (255, 255, 200, ring_alpha), (cx, cy), 14 + pulse, 2)
         pulse2 = int(2 * math.sin(tick * 1.5 + 1))
         pygame.draw.circle(surface, (255, 215, 0, 60), (cx, cy), 18 + pulse2, 1)
+
+        if self.hit_flash_frames > 0:
+            flash_ratio = self.hit_flash_frames / max(1, Config.EAGLE_HIT_INVULNERABILITY_FRAMES)
+            flash = pygame.Surface((70, 70), pygame.SRCALPHA)
+            pygame.draw.circle(flash, (255, 70, 60, int(95 * flash_ratio)), (35, 35), 32, 3)
+            surface.blit(flash, (cx - 35, cy - 35))
 
 class Particle(GameObject):
     """Partikel-Effekt für Explosionen - Feuer, Rauch, Funken"""
@@ -3369,6 +3414,9 @@ class GameManager:
     def _coop_label(self) -> str:
         return "Co-op AN" if self.coop_enabled else "Solo"
 
+    def _time_limit_for_mode(self, mode) -> int:
+        return Config.FFA_TIME_LIMIT if mode == GameMode.FFA else Config.TIME_LIMIT
+
     def _cycle_difficulty(self) -> None:
         idx = Difficulty.ORDER.index(self.difficulty)
         self.difficulty = Difficulty.ORDER[(idx + 1) % len(Difficulty.ORDER)]
@@ -3401,6 +3449,7 @@ class GameManager:
         self.game_mode = mode
         self.selected_map = map_type
         self.game_time = 0
+        self.time_limit = self._time_limit_for_mode(mode)
         self.powerup_spawn_timer = 0
         self.mission = "Eagle Protect"
         self.mission_intro_text = ""
@@ -3869,6 +3918,8 @@ class GameManager:
 
         # Musik-Ducking aktualisieren
         self.sound_manager._update_music_ducking()
+        if self.eagle:
+            self.eagle.update()
 
         keys = pygame.key.get_pressed()
 
@@ -3937,6 +3988,8 @@ class GameManager:
                     return
                 self.wave_manager.next_wave()
                 self._award_wave_bonus()
+                if self.eagle:
+                    self.eagle.repair(Config.EAGLE_WAVE_REPAIR)
                 self.screen_shake = 10
                 # Boss-Welle Mission
                 if self.wave_manager.is_boss_wave:
@@ -4008,12 +4061,19 @@ class GameManager:
         if bullet not in self.bullets:
             return
 
-        # Check eagle collision (nur Enemy-Bullets zerstören die Basis)
+        # Check eagle collision (Enemy-Bullets beschädigen die Basis schrittweise)
         if self.eagle and bullet.owner == "enemy" and self.eagle.state == EagleState.PROTECTED and bullet.rect.colliderect(self.eagle.rect):
-            self.eagle.state = EagleState.HIT
-            self.screen_shake = 20
-            self._create_explosion(bullet.rect.center)
-            self.game_state = GameState.GAME_OVER
+            damage_result = self.eagle.take_damage(1)
+            if damage_result == "destroyed":
+                self.screen_shake = 20
+                self._create_explosion(bullet.rect.center)
+                self.game_state = GameState.GAME_OVER
+            elif damage_result == "damaged":
+                self.screen_shake = 10
+                self._create_small_explosion(bullet.rect.center)
+                self.sound_manager.play_eagle_alert()
+            else:
+                self.screen_shake = max(self.screen_shake, 4)
             self.bullets.remove(bullet)
             return
 
@@ -4804,12 +4864,22 @@ class GameManager:
         # === BASIS-STATUS UND KOMMANDO-LEISTE ===
         if self.eagle:
             eagle_ok = self.eagle.state == EagleState.PROTECTED
-            eagle_color = Config.COLOR_EAGLE if eagle_ok else Config.COLOR_ENEMY
-            eagle_text = "EAGLE BASE SECURE" if eagle_ok else "EAGLE BASE CRITICAL"
-            eagle_rect = pygame.Rect(Config.WIDTH // 2 - 170, Config.HEIGHT - 86, 340, 34)
+            eagle_ratio = self.eagle.health / max(1, self.eagle.max_health)
+            if not eagle_ok:
+                eagle_color = Config.COLOR_ENEMY
+                eagle_text = "EAGLE BASE CRITICAL"
+            elif eagle_ratio <= 0.35:
+                eagle_color = (255, 115, 80)
+                eagle_text = f"EAGLE BASE DAMAGED  HP {self.eagle.health}/{self.eagle.max_health}"
+            else:
+                eagle_color = Config.COLOR_EAGLE
+                eagle_text = f"EAGLE BASE SECURE  HP {self.eagle.health}/{self.eagle.max_health}"
+            eagle_rect = pygame.Rect(Config.WIDTH // 2 - 210, Config.HEIGHT - 100, 420, 48)
             self._draw_glass_panel(eagle_rect, border_color=eagle_color, fill=(8, 10, 18, 155), radius=13)
-            self._draw_text_in_rect(eagle_text, eagle_rect.inflate(-16, -6), font_size=22,
-                                    color=eagle_color, bold=True, shadow=False)
+            self._draw_text_in_rect(eagle_text, (eagle_rect.x + 14, eagle_rect.y + 6, eagle_rect.width - 28, 22),
+                                    font_size=21, color=eagle_color, bold=True, shadow=False)
+            self._draw_meter((eagle_rect.x + 18, eagle_rect.bottom - 16, eagle_rect.width - 36, 9),
+                             eagle_ratio, eagle_color)
 
         strip = pygame.Rect(Config.WIDTH // 2 - 470, Config.HEIGHT - 42, 940, 30)
         self._draw_glass_panel(strip, border_color=(76, 86, 130), fill=(4, 6, 13, 138), radius=10)
