@@ -1749,6 +1749,18 @@ class Player:
         pygame.draw.circle(surface, (40, 40, 40),
                           (int(cannon_end_x), int(cannon_end_y)), 2)
 
+        # Dezenter Ziel-Indikator: zeigt die aktuelle Schussrichtung als Retikel an.
+        if self.health > 0:
+            aim = pygame.Vector2(self.last_direction) if self.last_direction.length() > 0 else pygame.Vector2(1, 0)
+            if aim.length() > 0:
+                aim.normalize_ip()
+                ax = int(cx + aim.x * 50)
+                ay = int(cy + aim.y * 50)
+                ret = pygame.Surface((26, 26), pygame.SRCALPHA)
+                pygame.draw.circle(ret, (*self.color[:3], 90), (13, 13), 9, 2)
+                pygame.draw.circle(ret, (*self.color[:3], 160), (13, 13), 2)
+                surface.blit(ret, (ax - 13, ay - 13))
+
     def take_damage(self, amount=1) -> bool:
         """Nimmt Schaden, wenn unverwundbar oder Shield aktiv, ignoriert Schaden"""
         if self.invulnerable:
@@ -2120,6 +2132,9 @@ class Enemy:
             self.attack_range = 105
             self.keep_distance = 95
             self.reaction_frames = 24
+            # Etwas weniger aushalten: Scout bleibt bei 1, Gunner 2->1, Brute 4->3.
+            self.health = max(1, self.health - 1)
+            self.max_health = self.health
         elif difficulty == Difficulty.HARD:
             self.speed *= 1.18
             self.shoot_cooldown = max(25, int(self.shoot_cooldown * 0.65))
@@ -2339,6 +2354,9 @@ class Enemy:
 # WAVE MANAGER (Horde Modus)
 # ============================================================================
 class WaveManager:
+    # Vorwarnzeit (in Frames) bevor ein Gegner wirklich erscheint (~0,6 s).
+    TELEGRAPH_FRAMES = 36
+
     def __init__(self) -> None:
         self.current_wave = 0
         self.total_waves = Config.TOTAL_WAVES
@@ -2347,6 +2365,8 @@ class WaveManager:
         self.wave_complete = False
         self.level = 1
         self.is_boss_wave = False
+        # Aktive Spawn-Vorwarnungen: {x, y, timer, max_timer, enemy_type, difficulty}
+        self.pending_spawns: list[dict] = []
 
     def _is_spawn_valid(self, x, y, players, enemies, walls, eagle) -> bool:
         """Prüft ob Spawn-Position fair ist"""
@@ -2390,54 +2410,99 @@ class WaveManager:
             return EnemyType.GUNNER
         return EnemyType.BRUTE
 
-    def spawn_enemy(self, enemies_list, players, walls, eagle, game=None):
-        """Spawnet einen neuen Enemy mit fairem Spawn-Schutz, Typ und Modus-Schwierigkeit."""
-        if self.enemies_to_spawn > 0:
-            # Mehrere Versuche für faire Position
-            max_attempts = 50
-            for _ in range(max_attempts):
-                x = random.randint(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE)
-                y = random.randint(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE)
+    def _spawn_interval_frames(self, game):
+        """Spawn-Rhythmus pro Schwierigkeit: Easy gibt mehr Atemzug zwischen Gegnern."""
+        base = Config.ENEMY_SPAWN_INTERVAL
+        diff = getattr(game, "difficulty", None) if game else None
+        if diff == Difficulty.EASY:
+            return int(base * 1.4)
+        if diff == Difficulty.HARD:
+            return int(base * 0.75)
+        return base
 
+    def _telegraph_frames(self, game):
+        """Vorwarnzeit vor dem Erscheinen – Easy gewährt mehr Reaktionszeit."""
+        diff = getattr(game, "difficulty", None) if game else None
+        if diff == Difficulty.EASY:
+            return int(self.TELEGRAPH_FRAMES * 1.4)
+        return self.TELEGRAPH_FRAMES
+
+    def _max_concurrent(self, game):
+        """Maximal gleich­zeitig lebende + angekündigte Gegner – schützt vor Früh-Wave-Overrun."""
+        diff = getattr(game, "difficulty", None) if game else None
+        if diff == Difficulty.EASY:
+            return 4
+        if diff == Difficulty.HARD:
+            return 9
+        return 6
+
+    def _horde_spawn_candidates(self):
+        """Feste Spawn-Säulen oben am Kartenrand (klassische Battle-City-Spawn-Logik)."""
+        gs = Config.GRID_SIZE
+        y = gs * 2
+        return [(int(Config.WIDTH * f), y) for f in (0.18, 0.5, 0.82)]
+
+    def _pick_spawn_position(self, players, enemies_list, walls, eagle):
+        """Fairer Spawn-Punkt: erst feste Top-Säulen, dann obere Hälfte, dann Grid-Fallback."""
+        candidates = self._horde_spawn_candidates()
+        random.shuffle(candidates)
+        for x, y in candidates:
+            if self._is_spawn_valid(x, y, players, enemies_list, walls, eagle):
+                return (x, y)
+        for _ in range(50):
+            x = random.randint(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE)
+            y = random.randint(Config.GRID_SIZE, Config.HEIGHT // 2)
+            if self._is_spawn_valid(x, y, players, enemies_list, walls, eagle):
+                return (x, y)
+        for y in range(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE, Config.GRID_SIZE):
+            for x in range(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE, Config.GRID_SIZE):
                 if self._is_spawn_valid(x, y, players, enemies_list, walls, eagle):
-                    enemy_type = self._select_enemy_type()
-                    difficulty = game._resolve_enemy_difficulty() if game else Difficulty.MEDIUM
-                    enemy = Enemy(x, y, enemy_type, ai_difficulty=difficulty, team_id="rust")
-                    if game:
-                        enemy.game = game
-                    enemies_list.append(enemy)
-                    self.enemies_to_spawn -= 1
-                    return enemy
-
-            # Fallback: geordnetes Grid durchsuchen, aber niemals in Wände spawnen.
-            for y in range(Config.GRID_SIZE, Config.HEIGHT - Config.GRID_SIZE, Config.GRID_SIZE):
-                for x in range(Config.GRID_SIZE, Config.WIDTH - Config.GRID_SIZE, Config.GRID_SIZE):
-                    if self._is_spawn_valid(x, y, players, enemies_list, walls, eagle):
-                        enemy_type = self._select_enemy_type()
-                        difficulty = game._resolve_enemy_difficulty() if game else Difficulty.MEDIUM
-                        enemy = Enemy(x, y, enemy_type, ai_difficulty=difficulty, team_id="rust")
-                        if game:
-                            enemy.game = game
-                        enemies_list.append(enemy)
-                        self.enemies_to_spawn -= 1
-                        return enemy
+                    return (x, y)
         return None
 
+    def spawn_enemy(self, enemies_list, players, walls, eagle, game=None) -> None:
+        """Stellt einen Gegner-Spawn in die Warteschlange: erst Vorwarnung, dann das Erscheinen."""
+        if self.enemies_to_spawn <= 0:
+            return
+        pos = self._pick_spawn_position(players, enemies_list, walls, eagle)
+        if pos is None:
+            return
+        x, y = pos
+        enemy_type = self._select_enemy_type()
+        difficulty = game._resolve_enemy_difficulty() if game else Difficulty.MEDIUM
+        telegraph = self._telegraph_frames(game)
+        self.pending_spawns.append({
+            "x": x, "y": y, "timer": telegraph, "max_timer": telegraph,
+            "enemy_type": enemy_type, "difficulty": difficulty,
+        })
+
     def update(self, enemies_list, players, walls, eagle, game=None) -> None:
-        """Update Wave Manager"""
+        """Update Wave Manager: Vorwarnungen ablaufen lassen und neue Spawns timen."""
         if self.wave_complete:
             return
 
-        # Spawn Timer
-        self.spawn_timer += 1
-        if self.spawn_timer >= Config.ENEMY_SPAWN_INTERVAL:
-            self.spawn_timer = 0
-            enemy = self.spawn_enemy(enemies_list, players, walls, eagle, game)
-            if enemy:
-                enemy.update_ai(players, walls, eagle.rect.center if eagle else (Config.WIDTH//2, Config.HEIGHT//2))
+        # Laufende Vorwarnungen in echte Gegner umwandeln.
+        for ps in self.pending_spawns[:]:
+            ps["timer"] -= 1
+            if ps["timer"] <= 0:
+                enemy = Enemy(ps["x"], ps["y"], ps["enemy_type"],
+                              ai_difficulty=ps["difficulty"], team_id="rust")
+                if game:
+                    enemy.game = game
+                enemies_list.append(enemy)
+                self.enemies_to_spawn = max(0, self.enemies_to_spawn - 1)
+                self.pending_spawns.remove(ps)
 
-        # Wave Progress - sofortiges Erkennen wenn alle Spawned und alle tot
-        if self.enemies_to_spawn == 0 and len(enemies_list) == 0:
+        # Neuen Spawn andecken, wenn Timing und Concurrent-Cap es zulassen.
+        self.spawn_timer += 1
+        if self.spawn_timer >= self._spawn_interval_frames(game):
+            self.spawn_timer = 0
+            live = len(enemies_list) + len(self.pending_spawns)
+            if self.enemies_to_spawn > 0 and live < self._max_concurrent(game):
+                self.spawn_enemy(enemies_list, players, walls, eagle, game)
+
+        # Welle fertig, wenn nichts mehr ansteht und niemand mehr lebt.
+        if self.enemies_to_spawn == 0 and not self.pending_spawns and len(enemies_list) == 0:
             self.wave_complete = True
 
     def next_wave(self) -> None:
@@ -2445,6 +2510,7 @@ class WaveManager:
         self.current_wave += 1
         self.wave_complete = False
         self.spawn_timer = 0
+        self.pending_spawns = []
 
         # Boss-Welle am Ende
         if self.current_wave == Config.BOSS_WAVE:
@@ -3736,7 +3802,8 @@ class GameManager:
                     self.selected_map = maps[keypad_keys.index(event.key)]
                 elif event.key in (pygame.K_LEFT, pygame.K_a):
                     self.selected_map = maps[(idx - 1) % len(maps)]
-                elif event.key in (pygame.K_RIGHT, pygame.K_d):
+                elif event.key == pygame.K_RIGHT:
+                    # D ist dokumentiert = Schwierigkeit; Rechts nur per Pfeiltaste.
                     self.selected_map = maps[(idx + 1) % len(maps)]
                 elif event.key in (pygame.K_UP, pygame.K_w):
                     self.selected_map = maps[(idx - 2) % len(maps)]
@@ -4670,6 +4737,10 @@ class GameManager:
         for wall in self.walls:
             wall.draw(self.screen)
 
+        # Spawn-Vorwarnungen (Horde): pulsierende Marker vor dem Gegner-Erscheinen.
+        if self.wave_manager:
+            self._draw_spawn_markers(self.wave_manager.pending_spawns)
+
         # Draw Players
         for player in self.players:
             player.draw(self.screen)
@@ -4693,6 +4764,7 @@ class GameManager:
 
         # Draw UI
         self._draw_ui()
+        self._draw_low_hp_warning()
 
         if self.game_mode == GameMode.MISSIONS and self.mission_intro_frames > 0:
             self._draw_mission_story_panel()
@@ -4758,6 +4830,47 @@ class GameManager:
             font = pygame.font.SysFont(None, 17, bold=True)
             rendered = font.render(label, True, (236, 239, 255))
             self.screen.blit(rendered, (rect.centerx - rendered.get_width() // 2, rect.centery - rendered.get_height() // 2))
+
+    def _draw_spawn_markers(self, pending) -> None:
+        """Pulsierende Vorwarnung an kommenden Gegner-Spawn-Punkten."""
+        if not pending:
+            return
+        tick = pygame.time.get_ticks() / 1000
+        gs = Config.GRID_SIZE
+        for ps in pending:
+            cx = int(ps["x"]) + (gs - 10) // 2
+            cy = int(ps["y"]) + (gs - 10) // 2
+            progress = 1.0 - (ps["timer"] / max(1, ps["max_timer"]))
+            pulse = 0.5 + 0.5 * math.sin(tick * 14)
+            surf = pygame.Surface((gs * 3, gs * 3), pygame.SRCALPHA)
+            c0, c1 = gs * 3 // 2, gs * 3 // 2
+            outer = int(gs * 1.1)
+            cur_r = max(6, int(outer * (1.0 - progress) + 6))
+            alpha = int(70 + 130 * pulse)
+            pygame.draw.circle(surf, (255, 60, 60, alpha), (c0, c1), cur_r, 3)
+            pygame.draw.circle(surf, (255, 210, 80, int(50 + 60 * pulse)), (c0, c1), max(2, cur_r - 7), 1)
+            arm = cur_r + 5
+            pygame.draw.line(surf, (255, 90, 90, alpha), (c0 - arm, c1), (c0 - arm + 7, c1), 2)
+            pygame.draw.line(surf, (255, 90, 90, alpha), (c0 + arm - 7, c1), (c0 + arm, c1), 2)
+            pygame.draw.line(surf, (255, 90, 90, alpha), (c0, c1 - arm), (c0, c1 - arm + 7), 2)
+            pygame.draw.line(surf, (255, 90, 90, alpha), (c0, c1 + arm - 7), (c0, c1 + arm), 2)
+            self.screen.blit(surf, (cx - c0, cy - c1))
+
+    def _draw_low_hp_warning(self) -> None:
+        """Pulsierender roter Rahmen, wenn ein lebender Spieler kurz vor dem Lebensverlust steht."""
+        if not any(p.health > 0 and p.health <= 2 and p.lives > 0 for p in self.players):
+            return
+        tick = pygame.time.get_ticks() / 1000
+        pulse = 0.5 + 0.5 * math.sin(tick * 6)
+        alpha = int(45 + 70 * pulse)
+        thickness = 26
+        vig = pygame.Surface((Config.WIDTH, Config.HEIGHT), pygame.SRCALPHA)
+        color = (255, 40, 40, alpha)
+        pygame.draw.rect(vig, color, (0, 0, Config.WIDTH, thickness))
+        pygame.draw.rect(vig, color, (0, Config.HEIGHT - thickness, Config.WIDTH, thickness))
+        pygame.draw.rect(vig, color, (0, 0, thickness, Config.HEIGHT))
+        pygame.draw.rect(vig, color, (Config.WIDTH - thickness, 0, thickness, Config.HEIGHT))
+        self.screen.blit(vig, (0, 0))
 
     def _draw_hud_panel(self, x, y, width, height, title=None) -> None:
         """Abwärtskompatibler Wrapper für ältere HUD-Aufrufe."""
