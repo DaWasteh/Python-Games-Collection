@@ -3,11 +3,33 @@ from __future__ import annotations
 import math
 import random
 import threading
+import time
 from typing import TypedDict
 
 import pygame
 
 Color = tuple[int, int, int]
+
+
+def lighten(color, amount):
+    """Hellt eine RGB-Farbe auf (fuer Highlights ohne Alpha-Tricks)."""
+    return tuple(min(255, c + amount) for c in color[:3])
+
+
+def darken(color, amount):
+    """Dunkelt eine RGB-Farbe ab."""
+    return tuple(max(0, c - amount) for c in color[:3])
+
+
+def draw_soft_shadow(surface, x, y, width, height, alpha=90):
+    """Weicher Ellipsen-Schatten mit echtem Alpha.
+
+    pygame.draw.* ignoriert den Alpha-Kanal auf normalen Surfaces - deshalb
+    wird hier auf eine SRCALPHA-Flaeche gezeichnet und geblittet.
+    """
+    shadow = pygame.Surface((max(1, int(width)), max(1, int(height))), pygame.SRCALPHA)
+    pygame.draw.ellipse(shadow, (0, 0, 0, alpha), shadow.get_rect())
+    surface.blit(shadow, (int(x), int(y)))
 
 
 class MapConfig(TypedDict, total=False):
@@ -136,8 +158,7 @@ class Config:
         },
     }
 
-    # Wave Settings
-    TOTAL_WAVES = 10
+    # Wave Settings (TOTAL_WAVES ist oben bei Gameplay definiert)
     BOSS_WAVE = 10  # Boss-Welle am Ende
     TIME_LIMIT = 300  # Sekunden (5 Minuten) für Horde/Missionen
     FFA_TIME_LIMIT = 600  # Sekunden (10 Minuten) für längere Deathmatches
@@ -564,12 +585,13 @@ class Bullet(GameObject):
     def draw_with_trail(self, surface) -> None:
         cx, cy = self.rect.centerx, self.rect.centery
 
-        # Trail
+        # Trail (echtes Alpha: alte Positionen verblassen weich)
         for i, (tx, ty) in enumerate(self.trail):
             alpha = int(255 * (i / self.trail_length) * 0.6)
-            color = (*self.color[:3], alpha)
-            size = int(2 * (i / self.trail_length))
-            pygame.draw.circle(surface, color, (tx, ty), max(1, size))
+            size = max(1, int(2 * (i / self.trail_length)))
+            dot = pygame.Surface((size * 2, size * 2), pygame.SRCALPHA)
+            pygame.draw.circle(dot, (*self.color[:3], alpha), (size, size), size)
+            surface.blit(dot, (tx - size, ty - size))
 
         # Large outer glow
         glow_surf = pygame.Surface((self.rect.width + 20, self.rect.height + 20), pygame.SRCALPHA)
@@ -599,42 +621,51 @@ class Powerup(GameObject):
         self.pulse = 0.0
         self.hitbox = self.rect.inflate(30, 30)
 
-        # Typ-spezifische Farben und Symbole
+        # Typ-spezifische Farben (Icons werden als Vektorformen gezeichnet)
         if powerup_type == Powerup.SHIELD:
             self.color = (0, 255, 255)  # Cyan
-            self.symbol = "🛡️"
         elif powerup_type == Powerup.DOUBLE_SHOT:
             self.color = (255, 215, 0)  # Gold
-            self.symbol = "⚡"
         else:  # REPAIR
             self.color = (255, 165, 0)  # Orange
-            self.symbol = "❤️"
 
     def update(self) -> None:
         """Update Powerup"""
         self.pulse += 0.1
 
     def draw(self, surface) -> None:
-        """Zeichnet Powerup mit verbessertem Puls-Effekt"""
-        # Verwende Sinus für pulsierende Größe, damit sie nicht unendlich wächst
+        """Zeichnet Powerup mit weichem Puls-Glow und gezeichnetem Vektor-Icon."""
+        cx, cy = int(self.rect.centerx), int(self.rect.centery)
         pulse_val = math.sin(pygame.time.get_ticks() / 200)
-        pulse_size = 10 + int((pulse_val + 1) * 5)
+        pulse_size = 12 + int((pulse_val + 1) * 5)
 
-        # Pulsierender Hintergrund mit Glow
-        alpha = int(100 + 100 * pulse_val)
-        color = (*self.color[:3], alpha)
-        pygame.draw.circle(surface, color, (int(self.rect.centerx), int(self.rect.centery)), pulse_size)
+        # Pulsierender Glow (echtes Alpha via SRCALPHA)
+        glow = pygame.Surface((pulse_size * 2 + 4, pulse_size * 2 + 4), pygame.SRCALPHA)
+        alpha = int(60 + 60 * (pulse_val + 1) / 2)
+        pygame.draw.circle(glow, (*self.color[:3], alpha), (pulse_size + 2, pulse_size + 2), pulse_size)
+        pygame.draw.circle(glow, (0, 0, 0, 110), (pulse_size + 4, pulse_size + 4), 11)
+        surface.blit(glow, (cx - pulse_size - 2, cy - pulse_size - 2))
 
-        # Powerup-Symbol mit Schatten
-        pygame.draw.circle(surface, (0, 0, 0, 150), (int(self.rect.centerx) + 2, int(self.rect.centery) + 2), 10)
-        pygame.draw.circle(surface, self.color, (int(self.rect.centerx), int(self.rect.centery)), 10)
-        pygame.draw.circle(surface, (255, 255, 255), (int(self.rect.centerx), int(self.rect.centery)), 5)
+        # Muenz-Basis
+        pygame.draw.circle(surface, self.color, (cx, cy), 11)
+        pygame.draw.circle(surface, darken(self.color, 90), (cx, cy), 11, 2)
 
-        # Symbol rendern
-        font = pygame.font.SysFont(None, 24)
-        symbol_surface = font.render(self.symbol, True, (255, 255, 255))
-        surface.blit(symbol_surface, (int(self.rect.centerx) - symbol_surface.get_width()//2,
-                                    int(self.rect.centery) - symbol_surface.get_height()//2))
+        # Icon zeichnen statt Emoji-Font (rendert ueberall gleich)
+        icon_color = (20, 24, 34)
+        if self.powerup_type == Powerup.SHIELD:
+            pygame.draw.polygon(surface, icon_color, [
+                (cx - 5, cy - 5), (cx + 5, cy - 5), (cx + 5, cy + 1),
+                (cx, cy + 6), (cx - 5, cy + 1),
+            ])
+            pygame.draw.line(surface, self.color, (cx, cy - 3), (cx, cy + 3), 1)
+        elif self.powerup_type == Powerup.DOUBLE_SHOT:
+            pygame.draw.polygon(surface, icon_color, [
+                (cx + 3, cy - 7), (cx - 4, cy + 1), (cx - 1, cy + 1),
+                (cx - 3, cy + 7), (cx + 4, cy - 1), (cx + 1, cy - 1),
+            ])
+        else:  # REPAIR: Kreuz
+            pygame.draw.rect(surface, icon_color, (cx - 2, cy - 6, 4, 12))
+            pygame.draw.rect(surface, icon_color, (cx - 6, cy - 2, 12, 4))
 
 class Eagle(GameObject):
     def __init__(self, x, y) -> None:
@@ -722,12 +753,14 @@ class Eagle(GameObject):
         pygame.draw.circle(surface, base_color, (cx, cy), 7)
         pygame.draw.circle(surface, (255, 255, 200), (cx - 2, cy - 2), 3)
 
-        # Animierte Schutzringe
+        # Animierte Schutzringe (echtes Alpha via SRCALPHA-Flaeche)
         pulse = int(3 * math.sin(tick * 3))
         ring_alpha = int(100 + 50 * math.sin(tick * 2))
-        pygame.draw.circle(surface, (255, 255, 200, ring_alpha), (cx, cy), 14 + pulse, 2)
         pulse2 = int(2 * math.sin(tick * 1.5 + 1))
-        pygame.draw.circle(surface, (255, 215, 0, 60), (cx, cy), 18 + pulse2, 1)
+        rings = pygame.Surface((48, 48), pygame.SRCALPHA)
+        pygame.draw.circle(rings, (255, 255, 200, ring_alpha), (24, 24), 14 + pulse, 2)
+        pygame.draw.circle(rings, (255, 215, 0, 60), (24, 24), 18 + pulse2, 1)
+        surface.blit(rings, (cx - 24, cy - 24))
 
         if self.hit_flash_frames > 0:
             flash_ratio = self.hit_flash_frames / max(1, Config.EAGLE_HIT_INVULNERABILITY_FRAMES)
@@ -780,12 +813,12 @@ class Particle(GameObject):
 
         if self.particle_type == "fire":
             size = int(self.size * (0.5 + life_ratio * 1.5))
-            glow_surf = pygame.Surface((size * 4, size * 4), pygame.SRCALPHA)
+            glow_surf = pygame.Surface((size * 4 + 2, size * 4 + 2), pygame.SRCALPHA)
             glow_color = (255, min(255, int(200 * life_ratio)), 0, int(80 * life_ratio))
-            pygame.draw.circle(glow_surf, glow_color, (size * 2, size * 2), size * 2)
-            surface.blit(glow_surf, (int(self.rect.x - size * 2), int(self.rect.y - size * 2)))
+            pygame.draw.circle(glow_surf, glow_color, (size * 2 + 1, size * 2 + 1), size * 2)
             core_color = (255, min(255, int(150 + 105 * life_ratio)), int(50 * life_ratio), alpha)
-            pygame.draw.circle(surface, core_color, (int(self.rect.centerx), int(self.rect.centery)), max(1, size))
+            pygame.draw.circle(glow_surf, core_color, (size * 2 + 1, size * 2 + 1), max(1, size))
+            surface.blit(glow_surf, (int(self.rect.centerx - size * 2 - 1), int(self.rect.centery - size * 2 - 1)))
         elif self.particle_type == "smoke":
             size = int(self.size * (1 + (1 - life_ratio) * 2))
             smoke_surf = pygame.Surface((size * 3, size * 3), pygame.SRCALPHA)
@@ -794,14 +827,18 @@ class Particle(GameObject):
             surface.blit(smoke_surf, (int(self.rect.x - size * 1.5), int(self.rect.y - size * 1.5)))
         elif self.particle_type == "spark":
             size = max(1, int(self.size * life_ratio))
-            spark_color = (255, 255, min(255, int(200 + 55 * life_ratio)), alpha)
-            pygame.draw.circle(surface, spark_color, (int(self.rect.centerx), int(self.rect.centery)), size)
+            spark_surf = pygame.Surface((size * 2 + 6, size * 2 + 6), pygame.SRCALPHA)
+            center = (size + 3, size + 3)
             glow_color = (255, 255, 200, int(50 * life_ratio))
-            pygame.draw.circle(surface, glow_color, (int(self.rect.centerx), int(self.rect.centery)), size + 2)
+            pygame.draw.circle(spark_surf, glow_color, center, size + 2)
+            spark_color = (255, 255, min(255, int(200 + 55 * life_ratio)), alpha)
+            pygame.draw.circle(spark_surf, spark_color, center, size)
+            surface.blit(spark_surf, (int(self.rect.centerx - center[0]), int(self.rect.centery - center[1])))
         else:
-            size = int(self.size * life_ratio)
-            color = (*self.color[:3], alpha)
-            pygame.draw.circle(surface, color, (int(self.rect.centerx), int(self.rect.centery)), max(1, size))
+            size = max(1, int(self.size * life_ratio))
+            dot = pygame.Surface((size * 2, size * 2), pygame.SRCALPHA)
+            pygame.draw.circle(dot, (*self.color[:3], alpha), (size, size), size)
+            surface.blit(dot, (int(self.rect.centerx - size), int(self.rect.centery - size)))
 
 # ============================================================================
 # SOUND MANAGER (Hochwertige synthetisierte Sounds)
@@ -818,7 +855,7 @@ class SoundManager:
 
     # Vorberechnete Sound-Caches für Performance
     _sound_cache: dict = {}
-    CACHE_MAX = 64
+    CACHE_MAX = 256  # genug für alle SFX-Varianten + Musiknoten
 
     def __init__(self, frequency=None, channels=None, buffer=None) -> None:
         # Verwende übergebene Werte oder Defaults
@@ -900,6 +937,12 @@ class SoundManager:
             vibrato: Vibrato-Tiefe in Hz
             tremolo: Tremolo-Tiefe (0.0-1.0)
         """
+        # Synthese ist teuer (Python-Loop pro Sample) - identische Sounds cachen.
+        cache_key = self._make_key('wave', wave_type, frequency, duration_ms,
+                                   round(volume, 3), fade_out, harmonics, vibrato, tremolo)
+        if cache_key in SoundManager._sound_cache:
+            return SoundManager._sound_cache[cache_key]
+
         sample_rate = pygame.mixer.get_init()[0]
         num_samples = int(sample_rate * duration_ms / 1000)
         if num_samples < 1:
@@ -977,7 +1020,7 @@ class SoundManager:
             output[idx] = sample & 0xFF
             output[idx + 1] = (sample >> 8) & 0xFF
 
-        return pygame.mixer.Sound(bytes(output))
+        return self._cache_get_or_create(cache_key, lambda: pygame.mixer.Sound(bytes(output)))
 
     def _synthesize_noise(self, duration_ms: float, volume: float,
                           lowpass: float = 200, noise_type: str = 'white',
@@ -990,6 +1033,12 @@ class SoundManager:
             highpass: Hochpass-Frequenz
             sweep: Frequenz-Sweep am Ende (0 = kein Sweep)
         """
+        # Auch Rauschen cachen: die 8 Varianten pro Effekt bleiben abwechslungsreich genug.
+        cache_key = self._make_key('noise', duration_ms, round(volume, 3),
+                                   lowpass, noise_type, highpass, sweep)
+        if cache_key in SoundManager._sound_cache:
+            return SoundManager._sound_cache[cache_key]
+
         sample_rate = pygame.mixer.get_init()[0]
         num_samples = int(sample_rate * duration_ms / 1000)
         if num_samples < 1:
@@ -1057,7 +1106,7 @@ class SoundManager:
             output[idx] = sample & 0xFF
             output[idx + 1] = (sample >> 8) & 0xFF
 
-        return pygame.mixer.Sound(bytes(output))
+        return self._cache_get_or_create(cache_key, lambda: pygame.mixer.Sound(bytes(output)))
 
     def _play_stereo(self, left_sound, right_sound, pan: float = 0.5) -> None:
         """Spielt zwei Sounds mit Panning ab (links-rechts Positionierung)"""
@@ -1462,11 +1511,16 @@ class SoundManager:
         note_len = 120  # ms pro Note
 
         def play_note(freq, duration, volume, wave='triangle', harmonics=None) -> None:
-            if freq <= 0:
+            if freq <= 0 or volume <= 0:
                 return
             try:
-                s = self._synthesize_wave(wave, freq, duration, volume,
-                                         harmonics=harmonics or [(2, 0.1)])
+                # Noten werden gecacht: Synthese ist teuer, die Musik wiederholt sich.
+                harmonics = harmonics or [(2, 0.1)]
+                key = self._make_key('music', wave, freq, duration, round(volume, 3), harmonics)
+                s = self._cache_get_or_create(
+                    key,
+                    lambda: self._synthesize_wave(wave, freq, duration, volume, harmonics=harmonics),
+                )
                 s.play()
             except Exception:
                 pass
@@ -1506,7 +1560,8 @@ class SoundManager:
                                          self._music_volume * 0.05, 'sine',
                                          [(2, 0.1)])
 
-                        pass  # non-blocking: Sounds sofort abspielen
+                        # Takt halten: ohne Sleep wuerde der Loop die Audio-Kanaele fluten.
+                        time.sleep(note_len * 2 / 1000)
 
                     pattern_idx += 1
             except Exception:
@@ -1624,8 +1679,8 @@ class Player:
         return self.direction * Config.PLAYER_SPEED
 
     def shoot(self):
+        # Cooldown laeuft in update() jeden Frame ab - nicht nur bei gedrueckter Taste.
         if self.shoot_cooldown > 0:
-            self.shoot_cooldown -= 1
             return None
 
         direction = self.direction if self.direction.length() > 0 else self.last_direction
@@ -1660,9 +1715,8 @@ class Player:
         pygame.draw.circle(glow_surf, glow_rgba, (size * 1.5, size * 1.5), size * 1.5)
         surface.blit(glow_surf, (cx - size * 1.5, cy - size * 1.5))
 
-        # Schatten unter dem Panzer
-        pygame.draw.ellipse(surface, (0, 0, 0, 120),
-                          (cx - half - 3, cy + half - 4, size + 6, 12))
+        # Schatten unter dem Panzer (echtes Alpha)
+        draw_soft_shadow(surface, cx - half - 3, cy + half - 4, size + 6, 12, alpha=100)
 
         # Ketten mit Animation und 3D-Effekt
         chain_color = (70, 70, 70)
@@ -1699,7 +1753,7 @@ class Player:
         pygame.draw.rect(surface, self.color,
                         (cx - half, cy - half + 4, size, size - 8))
         # Körper-Highlight (oben)
-        pygame.draw.line(surface, (255, 255, 255, 80),
+        pygame.draw.line(surface, lighten(self.color, 70),
                         (cx - half + 2, cy - half + 5),
                         (cx + half - 2, cy - half + 5), 1)
         # Kontur
@@ -1713,12 +1767,12 @@ class Player:
         # Turm mit Schatten und Highlight
         turret_radius = half - 3
         pygame.draw.circle(surface, (40, 40, 40), (cx + 2, cy + 2), turret_radius)
-        pygame.draw.circle(surface, (*self.color[:3], 220), (cx, cy), turret_radius)
-        pygame.draw.circle(surface, (255, 255, 255, 40), (cx - 1, cy - 1), turret_radius - 2)
+        pygame.draw.circle(surface, darken(self.color, 25), (cx, cy), turret_radius)
+        pygame.draw.circle(surface, lighten(self.color, 35), (cx - 1, cy - 1), turret_radius - 2, 1)
         pygame.draw.circle(surface, (70, 70, 70), (cx, cy), turret_radius, 1)
         # Turm-Mittelteil
-        pygame.draw.circle(surface, (*self.color[:3], 180), (cx, cy), 5)
-        pygame.draw.circle(surface, (255, 255, 255, 50), (cx, cy), 3)
+        pygame.draw.circle(surface, darken(self.color, 50), (cx, cy), 5)
+        pygame.draw.circle(surface, lighten(self.color, 90), (cx, cy), 3)
 
         # Kanone mit Schatten, Highlight und Mündung
         cannon_length = 22
@@ -1776,6 +1830,10 @@ class Player:
 
     def update(self, walls) -> None:
         """Update Player"""
+        # Schuss-Cooldown jeden Frame reduzieren (auch ohne gedrueckte Feuertaste)
+        if self.shoot_cooldown > 0:
+            self.shoot_cooldown -= 1
+
         # Respawn Timer / kurze Spawn-Unverwundbarkeit
         if self.respawn_timer > 0:
             self.respawn_timer -= 1
@@ -1790,27 +1848,28 @@ class Player:
                 self.double_shot_active = False
 
     def move(self, dx, dy, walls, shake) -> None:
-        """Bewegt Spieler mit Kollisionserkennung"""
-        # Neue Position berechnen
-        new_x = self.rect.centerx + dx
-        new_y = self.rect.centery + dy
-
-        # Bildschirmgrenzen
-        new_x = max(self.rect.width//2, min(new_x, Config.WIDTH - self.rect.width//2))
-        new_y = max(self.rect.height//2, min(new_y, Config.HEIGHT - self.rect.height//2))
-
-        # Kollision mit Wänden prüfen
-        self.rect.centerx = new_x
-        self.rect.centery = new_y
-
+        """Bewegt Spieler achsengetrennt: erlaubt sauberes Entlanggleiten an Wänden."""
+        # X-Achse
+        self.rect.x += dx
         for wall in walls:
             if self.rect.colliderect(wall.rect):
-                # X-Achse prüfen
-                if dx != 0:
-                    self.rect.centerx -= dx
-                # Y-Achse prüfen
-                if dy != 0:
-                    self.rect.centery -= dy
+                if dx > 0:
+                    self.rect.right = wall.rect.left
+                elif dx < 0:
+                    self.rect.left = wall.rect.right
+        self.rect.left = max(0, self.rect.left)
+        self.rect.right = min(Config.WIDTH, self.rect.right)
+
+        # Y-Achse
+        self.rect.y += dy
+        for wall in walls:
+            if self.rect.colliderect(wall.rect):
+                if dy > 0:
+                    self.rect.bottom = wall.rect.top
+                elif dy < 0:
+                    self.rect.top = wall.rect.bottom
+        self.rect.top = max(0, self.rect.top)
+        self.rect.bottom = min(Config.HEIGHT, self.rect.bottom)
 
     def draw_health_bar(self, surface) -> None:
         """Zeichnet Health-Bar über dem Panzer"""
@@ -2283,9 +2342,8 @@ class Enemy:
         pygame.draw.circle(glow_surf, glow_rgba, (size * 1.25, size * 1.25), size * 1.25)
         surface.blit(glow_surf, (cx - size * 1.25, cy - size * 1.25))
 
-        # Schatten
-        pygame.draw.ellipse(surface, (0, 0, 0, 100),
-                          (cx - half - 2, cy + half - 4, size + 4, 10))
+        # Schatten (echtes Alpha)
+        draw_soft_shadow(surface, cx - half - 2, cy + half - 4, size + 4, 10, alpha=90)
 
         # Ketten mit 3D-Effekt
         chain_color = (60, 60, 60)
@@ -2306,7 +2364,7 @@ class Enemy:
                         (cx - half + 1, cy - half + 5, size, size - 5))
         pygame.draw.rect(surface, self.color,
                         (cx - half, cy - half + 4, size, size - 8))
-        pygame.draw.line(surface, (255, 100, 100, 60),
+        pygame.draw.line(surface, lighten(self.color, 60),
                         (cx - half + 2, cy - half + 5),
                         (cx + half - 2, cy - half + 5), 1)
         pygame.draw.rect(surface, (70, 30, 30),
@@ -2315,10 +2373,10 @@ class Enemy:
         # Turm mit Schatten und Highlight
         turret_radius = half - 3
         pygame.draw.circle(surface, (40, 20, 20), (cx + 2, cy + 2), turret_radius)
-        pygame.draw.circle(surface, (*self.color[:3], 200), (cx, cy), turret_radius)
-        pygame.draw.circle(surface, (255, 100, 100, 30), (cx - 1, cy - 1), turret_radius - 2)
+        pygame.draw.circle(surface, darken(self.color, 25), (cx, cy), turret_radius)
+        pygame.draw.circle(surface, lighten(self.color, 40), (cx - 1, cy - 1), turret_radius - 2, 1)
         pygame.draw.circle(surface, (70, 30, 30), (cx, cy), turret_radius, 1)
-        pygame.draw.circle(surface, (200, 50, 50, 150), (cx, cy), 5)
+        pygame.draw.circle(surface, (200, 50, 50), (cx, cy), 5)
 
         # Kanone mit Schatten und Highlight
         cannon_length = 20
@@ -3409,6 +3467,9 @@ class GameManager:
         self.sound_manager = SoundManager()
         self.background = BackgroundRenderer()
 
+        # Zwischenfläche fürs Spielfeld: ermöglicht echten Screen-Shake beim Blitten
+        self.world_surface = pygame.Surface((Config.WIDTH, Config.HEIGHT))
+
         # Game entities
         self.players: list[Player] = []
         self.enemies: list[Enemy] = []
@@ -3725,13 +3786,10 @@ class GameManager:
                     self._handle_overlay_click(event.pos)
                 continue
 
+            # MOUSEBUTTONUP absichtlich NICHT als Klick werten: sonst wuerde ein Klick
+            # doppelt verarbeitet (z.B. Overlay-Button schliesst und der Release trifft
+            # direkt einen Button im dahinterliegenden Menue).
             if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-                if self.game_state == GameState.PLAYING:
-                    self._handle_volume_slider_click(event.pos)
-                elif self.game_state in [GameState.MAIN_MENU, GameState.LEVEL_SELECT]:
-                    self._handle_menu_mouse_click(event.pos)
-                elif self.game_state in [GameState.PAUSED, GameState.GAME_OVER, GameState.VICTORY]:
-                    self._handle_overlay_click(event.pos)
                 continue
 
             if event.type == pygame.MOUSEMOTION:
@@ -3902,6 +3960,8 @@ class GameManager:
         self._ensure_selected_map_for_mode()
         self.reset_game(self.game_mode, self.selected_map)
         self.game_state = GameState.PLAYING
+        # Hintergrundmusik starten (laeuft als Daemon-Thread, mehrfacher Aufruf ist no-op)
+        self.sound_manager.play_music()
 
     def _toggle_fullscreen(self) -> None:
         """Schaltet Vollbild an/aus."""
@@ -4160,6 +4220,7 @@ class GameManager:
                             if player.lives <= 0:
                                 self.game_state = GameState.GAME_OVER
                                 self.sound_manager.play_lose()
+                                self._lose_played = True  # verhindert doppelten Sound im Game-Over-Screen
                             else:
                                 # Respawn player mit Unverwundbarkeit
                                 free_pos = self._find_free_positions(self.walls, 1, 50)
@@ -4725,42 +4786,52 @@ class GameManager:
         self.screen.blit(footer, (Config.WIDTH // 2 - footer.get_width() // 2, box_y + box_height + 24))
 
     def _draw_game(self) -> None:
-        """Zeichnet Gameplay"""
+        """Zeichnet Gameplay (Welt auf Zwischenfläche, damit Screen-Shake wirkt)"""
+        world = self.world_surface
+
         # Hintergrund zeichnen
-        self.background.draw(self.screen, self.selected_map)
+        self.background.draw(world, self.selected_map)
 
         # Draw Eagle
         if self.eagle:
-            self.eagle.draw_adler(self.screen)
+            self.eagle.draw_adler(world)
 
         # Draw Walls
         for wall in self.walls:
-            wall.draw(self.screen)
+            wall.draw(world)
 
         # Spawn-Vorwarnungen (Horde): pulsierende Marker vor dem Gegner-Erscheinen.
         if self.wave_manager:
-            self._draw_spawn_markers(self.wave_manager.pending_spawns)
+            self._draw_spawn_markers(world, self.wave_manager.pending_spawns)
 
         # Draw Players
         for player in self.players:
-            player.draw(self.screen)
+            player.draw(world)
 
         # Draw Enemies
         for e in self.enemies:
-            e.draw(self.screen)
-            e.draw_health_bar(self.screen)
+            e.draw(world)
+            e.draw_health_bar(world)
 
         # Draw Powerups
         for powerup in self.powerups:
-            powerup.draw(self.screen)
+            powerup.draw(world)
 
         # Draw Bullets
         for b in self.bullets:
-            b.draw_with_trail(self.screen)
+            b.draw_with_trail(world)
 
         # Draw Particles
         for particle in self.particles:
-            particle.draw(self.screen)
+            particle.draw(world)
+
+        # Welt mit Shake-Versatz auf den Bildschirm bringen
+        if self.screen_shake > 0:
+            magnitude = min(12, self.screen_shake)
+            offset = (random.randint(-magnitude, magnitude), random.randint(-magnitude, magnitude))
+        else:
+            offset = (0, 0)
+        self.screen.blit(world, offset)
 
         # Draw UI
         self._draw_ui()
@@ -4831,7 +4902,7 @@ class GameManager:
             rendered = font.render(label, True, (236, 239, 255))
             self.screen.blit(rendered, (rect.centerx - rendered.get_width() // 2, rect.centery - rendered.get_height() // 2))
 
-    def _draw_spawn_markers(self, pending) -> None:
+    def _draw_spawn_markers(self, surface, pending) -> None:
         """Pulsierende Vorwarnung an kommenden Gegner-Spawn-Punkten."""
         if not pending:
             return
@@ -4854,7 +4925,7 @@ class GameManager:
             pygame.draw.line(surf, (255, 90, 90, alpha), (c0 + arm - 7, c1), (c0 + arm, c1), 2)
             pygame.draw.line(surf, (255, 90, 90, alpha), (c0, c1 - arm), (c0, c1 - arm + 7), 2)
             pygame.draw.line(surf, (255, 90, 90, alpha), (c0, c1 + arm - 7), (c0, c1 + arm), 2)
-            self.screen.blit(surf, (cx - c0, cy - c1))
+            surface.blit(surf, (cx - c0, cy - c1))
 
     def _draw_low_hp_warning(self) -> None:
         """Pulsierender roter Rahmen, wenn ein lebender Spieler kurz vor dem Lebensverlust steht."""
@@ -5164,6 +5235,7 @@ class GameManager:
             self.draw()
             self.clock.tick(Config.FPS)
 
+        self.sound_manager.stop_music()
         pygame.quit()
 
 # ============================================================================
