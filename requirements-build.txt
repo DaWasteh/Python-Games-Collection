@@ -1,0 +1,4 @@
+-r requirements.txt
+# Reproduzierbare Windows-v1.1-Builds.
+pygame==2.6.1
+pyinstaller==6.22.2

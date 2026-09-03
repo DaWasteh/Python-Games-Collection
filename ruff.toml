@@ -1,0 +1,45 @@
+target-version = "py310"
+line-length = 88
+exclude = ["**/build/**", "**/dist/**"]
+
+[lint]
+select = [
+    "F",
+    "E",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "TCH",
+    "FA",
+    "C4",
+    "RET",
+    "RUF",
+    "PTH",
+    "PT",
+]
+ignore = [
+    "E501",    # Lange UI-Texte und Datenzeilen werden vom Formatter nicht sinnvoll geteilt.
+    "RUF012",  # Config-Klassen enthalten bewusst zentrale, unveränderte Sammlungen.
+    "RUF002",  # Deutsche Dokumentation verwendet typografische Unicode-Zeichen.
+    "RUF003",
+    "SIM102",  # Verschachtelte Zustandslogik ist in den Game-Loops besser lesbar.
+    "SIM103",
+    "PT009",   # Tests verwenden absichtlich das dependency-freie stdlib-unittest.
+]
+
+fixable = ["ALL"]
+unfixable = []
+
+[lint.flake8-type-checking]
+strict = true
+
+[lint.isort]
+combine-as-imports = true
+
+[format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"

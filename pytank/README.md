@@ -1,181 +1,150 @@
-# PyTank - Tank Battle Arena
+# 🚜 PyTank - Tank Battle Arena
 
-PyTank ist ein modernes 2D-Tank-Spiel in Python/Pygame mit synthetischem Sound, State-Machine-KI, Powerups, dynamischen Maps und drei klar getrennten Spielarten: **Free For All**, **Horde** und **Missionen**.
+PyTank ist eine große lokale 2D-Tank-Arena in Python/Pygame. Das Spiel kombiniert drei Modi, optionale Zwei-Spieler-Teams, taktische Karten, State-Machine-KI, Powerups und vollständig synthetisiertes Stereo-Audio.
 
-## Features
+## Highlights
 
-- **Drei Spielmodi**: FFA, Horde und Missionen
-- **Co-op als Add-on**: per Toggle für alle Modi aktivierbar, kein eigener Modus
-- **KI-Schwierigkeiten**: Leicht, Mittel, Schwer und Mixed
-- **Mixed-KI**: mehrere KI-Logiken gleichzeitig auf der Map
-- **FFA-Teamsystem**: solo jeder gegen jeden, mit Co-op feste 2er-Teams bei gleicher Tankanzahl
-- **Horde-Modus**: Wellen überleben, solo oder zu zweit
-- **Missionen**: drei kurze Tutorial-/Quest-Maps mit Pythaner-vs.-Rusts-Comic-Story
-- **Powerups**: Shield, Double Shot, Repair
-- **Dynamische und handgebaute Maps** mit thematischen Varianten
-- **Synthetisierte Sounds** ohne externe Audiodateien
+- **Free For All:** solo jeder gegen jeden; im Co-op treten feste Zweierteams gegeneinander an
+- **Horde:** zehn Wellen mit fair angekündigten Spawnpunkten und finaler Bosswelle
+- **Missionen:** drei kurze Tutorial-/Story-Einsätze mit eigenen Karten und Briefings
+- **Co-op-Add-on:** in jedem Modus aktivierbar; das Match endet erst, wenn beide Spieler ausgeschieden sind
+- **Vier KI-Stufen:** Leicht, Mittel, Schwer und Mixed
+- **Elf verbundene Karten:** acht Arenen und drei Missionskarten
+- **Powerups:** Shield, Double Shot und Repair
+- **Präzise Bewegung:** Subpixel-Reste bleiben auch bei langsamen Gegnern und diagonalen Projektilen erhalten
+- **Moderne Oberfläche:** skalierbares Fenster, Fullscreen-Fallback, Maus, Touch, Tastaturfokus und gut lesbares HUD
+- **Ressourcenschonend:** feste 60-Hz-Simulation, 30 FPS in ruhenden Zuständen, Font-/Text-/Panel-/Partikel-Caches und harte Entity-Limits
+- **Kein Asset-Ordner nötig:** Sounds, Texturen und Effekte entstehen zur Laufzeit
 
 ## Spielmodi
 
 ### Free For All
 
-- **Solo**: 1 Spieler + KI-Tanks, jeder gegen jeden.
-- **Co-op**: 2 Spieler im selben Team; die KI wird ebenfalls in 2er-Teams verteilt.
-- Die Gesamtanzahl der Tanks bleibt gleich.
-- Ziel: Als letztes Team bzw. letzter Tank überleben.
+- **Solo:** ein Spieler und sieben KI-Panzer; jeder Tank ist ein eigenes Team.
+- **Co-op:** zwei Spieler bilden ein Team, die sechs KI-Panzer werden ebenfalls paarweise gruppiert.
+- Gewonnen hat das letzte aktive Team.
 
 ### Horde
 
-- Solo oder Co-op spielbar.
-- Überlebe Gegnerwellen bis zur finalen Welle.
-- Gegner spawnen wellenbasiert und werden mit späteren Wellen gefährlicher.
+- Solo oder lokal zu zweit.
+- Gegner erscheinen erst nach einem sichtbaren Warnmarker.
+- Die Basis besitzt fünf Trefferpunkte und wird zwischen Wellen teilweise repariert.
+- Die Anzahl gleichzeitig aktiver Gegner ist begrenzt; spätere Wellen werden anspruchsvoller.
 
 ### Missionen
 
-Drei kleine Tutorial-Quests mit eigenen Maps und Comic-Texten:
+1. **Die letzte Hoffnung** - Tutorial / super leicht
+2. **Der Rostpass** - leicht
+3. **Ferrum-Brücke** - mittel
 
-1. **Mission 1: Tor** - super leicht
-2. **Mission 2: Rostpass** - leicht
-3. **Mission 3: Ferrum-Brücke** - mittel
-
-Story-Kurzfassung: Die Pythaner werden von den Rusts angegriffen. Der Kommandant schickt Pythy-Wan `Player 1` als letzte Hoffnung in drei Einsätze.
-
-## Schwierigkeit
-
-Für FFA und Horde wählbar:
-
-- **Leicht**: langsamere, ungenauere KI
-- **Mittel**: Standard-KI
-- **Schwer**: aggressivere, schnellere und präzisere KI
-- **Mixed**: jeder KI-Panzer bekommt zufällig bzw. verteilt eine Leicht-/Mittel-/Schwer-Variante
-
-Missionen nutzen ihre eigene Story-Schwierigkeit.
+Während eines Briefings ist die Simulation eingefroren. `Enter`, Leertaste, Klick oder Touch schließt den Text sofort.
 
 ## Steuerung
 
-### Menü
+### Menüs
 
-| Aktion | Taste |
-| --- | --- |
-| Modus/Map wählen | Pfeile oder WASD |
-| Bestätigen / Starten | Enter oder Leertaste |
-| Co-op umschalten | C |
-| Schwierigkeit wechseln | D |
-| Zurück | ESC / Backspace |
-| Vollbild | F |
+| Aktion | Taste / Eingabe |
+|---|---|
+| Modus oder Karte wählen | Pfeiltasten, `W`/`S`/`A` oder Zifferntasten |
+| Bestätigen / starten | `Enter`, Leertaste, Klick oder Touch |
+| Co-op umschalten | `C` |
+| KI-Schwierigkeit wechseln | `D` |
+| Zurück | `Esc` oder Backspace |
+| Vollbild | `F`, `F11` oder `Alt` + `Enter` |
+| Ton stummschalten | `M` |
 
 ### Spieler 1
 
 | Aktion | Taste |
-| --- | --- |
-| Bewegung | WASD |
+|---|---|
+| Bewegen | `WASD` |
 | Schießen | Leertaste |
 
-### Spieler 2 / Co-op
+### Spieler 2
 
 | Aktion | Taste |
-| --- | --- |
-| Bewegung | Pfeiltasten |
-| Schießen | Enter |
+|---|---|
+| Bewegen | Pfeiltasten |
+| Schießen | `Enter` |
 
-### Im Spiel
+### Während des Spiels
 
 | Aktion | Taste |
-| --- | --- |
-| Pause | ESC oder P |
-| Musik leiser/lauter | V / C |
-| SFX leiser/lauter | B / N |
-| Mute | M |
-| Vollbild | F |
+|---|---|
+| Pause / fortsetzen | `Esc` oder `P` |
+| Musik leiser / lauter | `V` / `C` |
+| Effekte leiser / lauter | `B` / `N` |
+| Vorherige Lautstärken stummschalten / wiederherstellen | `M` |
+| Vollbild | `F`, `F11` oder `Alt` + `Enter` |
+
+Im Pausemenü setzt `Esc`/`P` fort, `R` startet die Runde neu und `Q` kehrt zum Hauptmenü zurück. Die beiden Audioregler unten rechts reagieren auch auf Maus und Touch. Bei Fokusverlust pausiert das Spiel automatisch.
 
 ## Installation
 
-### Voraussetzungen
+Unterstützt und in CI geprüft: Python **3.10 bis 3.12** mit Pygame 2.6.1 oder neuer innerhalb der 2.x-Reihe.
 
-- Python **3.10 bis 3.12** empfohlen
-- Pygame aus `requirements.txt`
+Vom Root-Verzeichnis der Collection:
 
-> Hinweis: Für dieses Projekt wird lokal Python 3.12 verwendet. Python 3.14 ist aktuell für Pygame/CI nicht empfohlen.
-
-### Setup
-
-```bash
-git clone https://github.com/DaWasteh/pytank.git
-cd pytank
+```powershell
 python -m venv .venv
-.venv\Scripts\activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe pytank\pytank.py
 ```
 
-### Starten
+Oder über den gemeinsamen Launcher:
+
+```powershell
+.venv\Scripts\python.exe launcher.py
+```
+
+## Tests und Qualität
 
 ```bash
-python pytank.py
+python -m pip install -r requirements-dev.txt
+python -m py_compile pytank/pytank.py
+ruff check .
+ruff format --check .
+python -m flake8 .
+python -m unittest discover -s pytank/tests -v
 ```
 
-Oder direkt ohne aktivierte Umgebung:
+Headless unter Linux/macOS:
 
 ```bash
-.venv\Scripts\python.exe pytank.py
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python -m unittest discover -s pytank/tests -v
 ```
 
-## Tests und Checks
+Mehr als 20 PyTank-Regressionstests prüfen unter anderem:
+
+- Start und Rendering aller Ansichten
+- stabile Font-/Text-Caches
+- alle Karten, Schlüsselflächen und Konnektivität
+- deterministische Seeds ohne Veränderung des Gameplay-Zufalls
+- Horde-Telegraphen und Wellenwechsel
+- Subpixel-Bewegung, Tankblocker und rein visuellen Screen-Shake
+- Co-op-Eliminierung und Friendly Fire
+- Briefing-Pause und Partikellimit
+- echtes 16-Bit-Stereoformat, Mixerkanäle, LRU-Cache und exakte Mute-Wiederherstellung
+
+## Windows-EXE
+
+Vom Root-Verzeichnis:
 
 ```bash
-python -m py_compile pytank.py
-python -m flake8 pytank.py tests/ --count --select=E9,F63,F7,F82 --show-source --statistics
-python -m flake8 pytank.py tests/ --count --statistics --max-line-length=120
-python tests/test_start.py
-python tests/test_sound.py
-python tests/test_exe.py
+python -m pip install -r requirements-build.txt
+pyinstaller --noconfirm --clean --onefile --windowed --name PyTank --distpath pytank/dist --workpath build/pytank --specpath build/specs pytank/pytank.py
 ```
 
-In Headless-Umgebungen können SDL-Dummy-Treiber genutzt werden:
+Die Ausgabe liegt unter `pytank/dist/PyTank.exe`. Getaggte Releases werden zusätzlich in GitHub Actions gebaut und fünf Sekunden lang headless gestartet.
 
-```bash
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python tests/test_start.py
-```
+## Technische Eckdaten
 
-## Standalone-EXE erstellen
-
-PyInstaller installieren:
-
-```bash
-pip install pyinstaller
-```
-
-EXE bauen:
-
-```bash
-pyinstaller --onefile --windowed pytank.py
-```
-
-Die fertige Datei liegt danach in `dist/`.
-
-Optional mit Icon:
-
-```bash
-pyinstaller --onefile --windowed --icon=icon.ico pytank.py
-```
-
-## Projektstruktur
-
-```text
-pytank/
-├── pytank.py              # Hauptspiel-Datei
-├── README.md              # Dokumentation
-├── requirements.txt       # Python-Abhängigkeiten
-├── tests/                 # Start-/Sound-/EXE-Tests
-├── .github/workflows/     # GitHub Actions CI
-├── dist/                  # Lokale Build-Ausgaben
-└── build/                 # Temporäre PyInstaller-Dateien
-```
-
-## GitHub Actions
-
-Der CI-Workflow lintet und testet das Projekt unter unterstützten Python-Versionen. Für Pygame werden Dummy-SDL-Treiber bzw. Headless-kompatible Einstellungen verwendet.
+- Logische Auflösung: **1600 × 1200**, automatisch skaliert
+- Simulation: feste **60 Hz** mit begrenztem Aufholbudget
+- Menüs, Pause und Endansichten: **30 FPS**
+- Mixer: 16-Bit, 48 kHz, Stereo; 24 Playback-Kanäle
+- Version: **1.1.0**
 
 ## Lizenz
 
-Siehe Repository-Lizenzdatei.
+Die Lizenzierung gilt projektweit und wird im Repository-Root angegeben.

@@ -1,131 +1,104 @@
 # 🎮 Psykanoid
 
-Ein modernes 2-Spieler Breakout Spiel für Windows.
+Psykanoid ist ein schnelles Neon-Breakout für **einen oder zwei lokale Spieler**. Es benötigt außer Pygame keine Spiel-Assets: Grafik und Sound werden zur Laufzeit erzeugt.
 
-## 📖 Beschreibung
+## Highlights
 
-Psykanoid ist ein Breakout Spiel mit Singleplayer und 2-Spieler Modus. Zwei Spieler können gleichzeitig auf demselben Bildschirm spielen und um Punkte konkurrieren.
+- **Solo-Run und lokales Neon-Duell**
+- Zwei getrennte Bälle und Leben im Duell; Treffer können weiterhin Punkte „stehlen“
+- Präzise Kreis-gegen-Rechteck-Kollisionen ohne falsche Ecktreffer
+- Normale und verstärkte Steine mit sichtbarem Schadenszustand
+- Fortlaufende Level, steigendes Balltempo und Level-Bonus
+- Maus-, Tastatur- und Fullscreen-Bedienung
+- Automatische Pause bei Fokusverlust
+- Synthetische Sounds **ohne NumPy und ohne externe Audiodateien**
+- Gecachte Grafikeffekte, begrenzte Partikelzahl und 30-FPS-Limit in ruhenden Menüs
 
-## ✨ Features
+## Steuerung
 
-- 🎯 **Singleplayer oder 2-Spieler Modus** - Wähle deinen Spielstil am Startbildschirm
-- 🎱 Zwei Bälle für einen kompetitiven Punkte-Wettkampf
-- 🧱 Level mit buntem Grid aus Steinen (einige benötigen 2 Treffer mit Farbwechsel)
-- 📐 Präzise Kollisionserkennung mit dynamischem Abprallwinkel am Paddle
-- 🔊 Synthetische Sound-Effekte (keine externen Dateien benötigt)
+### Menü
 
-## 🎮 Steuerung
+| Aktion | Taste |
+|---|---|
+| Modus wählen | `←` / `→` oder `1` / `2` |
+| Spiel starten | `Enter` oder `Leertaste` |
+| Vollbild | `F11` oder `Alt` + `Enter` |
+| Ton an/aus | `M` |
+| Beenden | `Esc` |
 
-### Singleplayer Modus
-| Spieler | Tasten |
-|---------|--------|
-| **Spieler 1** | `A` (links), `D` (rechts) |
+Alle großen Menüflächen lassen sich auch anklicken.
 
-### 2-Spieler Modus
-| Spieler | Tasten |
-|---------|--------|
-| **Spieler 1** | `A` (links), `D` (rechts) |
-| **Spieler 2** | `←` (links), `→` (rechts) |
+### Im Spiel
 
-| **Beide** | `ESC` (beenden), `LEERTASTE` (neu starten nach Game Over) |
+| Aktion | Spieler 1 / Solo | Spieler 2 |
+|---|---|---|
+| Bewegen | `A` / `D` | `←` / `→` |
+| Eigenen Ball starten | `W` (Solo zusätzlich `Leertaste`) | `O` |
+| Pause | `P` oder `Esc` | `P` oder `Esc` |
+| Ton an/aus | `M` | `M` |
+| Vollbild | `F11` oder `Alt` + `Enter` | `F11` oder `Alt` + `Enter` |
 
-## 🛠️ Systemanforderungen
+Im Pause-Menü: `P`/`Esc` fortsetzen, `R` neu starten, `Q` zum Hauptmenü.
 
-- Windows 10/11
-- Python 3.12+
-- 27 MB Speicherplatz für die exe
+## Spielregeln
 
-## 📦 Installation
+- Ein zerstörter Stein bringt **100 Punkte**, ein erster Treffer auf einen verstärkten Stein **20 Punkte**.
+- Ein verfehlter eigener Ball kostet ein Leben und bis zu **50 Punkte**.
+- Im Duell bestimmt der letzte Paddle-Treffer, wer die nächsten Steinpunkte erhält. Das Leben bleibt korrekt dem ursprünglichen Ballbesitzer zugeordnet.
+- Sind alle Steine zerstört, startet das nächste Level. Jeder noch aktive Spieler erhält **500 Bonuspunkte**.
+- Das Balltempo steigt in den ersten Leveln leicht an.
+- Solo endet nach dem letzten Leben; im Duell erst, wenn beide Spieler ausgeschieden sind.
 
-### Option 1: Direkt aus der exe (Empfohlen)
+## Installation und Start
 
-Laden Sie die fertige `Psykanoid.exe` herunter und starten Sie sie direkt. Keine Installation erforderlich!
-
-### Option 2: Von Quellcode aus
+Unterstützt wird Python **3.10 bis 3.12**.
 
 ```bash
-# 1. Python 3.12 installieren (falls nicht vorhanden)
-# Download: https://www.python.org/downloads/
-
-# 2. Projekt-Verzeichnis öffnen
-cd c:/LAB/Psykanoid
-
-# 3. Virtuelle Umgebung erstellen
-"C:\Users\Sebas\AppData\Local\Programs\Python\Python312\python.exe" -m venv .venv
-
-# 4. Abhängigkeiten installieren
-.venv\Scripts\python.exe -m pip install --upgrade pip
-.venv\Scripts\python.exe -m pip install pygame numpy pyinstaller
-
-# 5. Spiel ausführen
-.venv\Scripts\python.exe psykanoid.py
-
-# 6. Oder zur standalone exe kompilieren
-.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name Psykanoid psykanoid.py
-
-# Die exe wird in dist/Psykanoid.exe erstellt
+git clone https://github.com/DaWasteh/Python-Games-Collection.git
+cd Python-Games-Collection
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe psykanoid\psykanoid.py
 ```
 
-## 🎮 Spielmodus
+Alternativ über den gemeinsamen Launcher:
 
-Beim Start des Spiels erscheint ein Menü mit zwei Optionen:
-
-1. **SINGLEPLAYER** - Spielen Sie allein mit einem Paddle (Tasten: A/ D)
-2. **2-PLAYER** - Spielen Sie mit einem Freund gleichzeitig (Tasten: A/D für Spieler 1, Pfeiltasten für Spieler 2)
-
-Wählen Sie Ihren Modus mit der **LEERTASTE** oder beenden Sie das Spiel mit **ESC**.
-
-## 📄 Lizenz
-
-Dieses Projekt ist ein Hobby-Projekt.
-
-## 📝 Technische Details
-
-- **Game Engine**: Pygame 2.6.1
-- **Python Version**: 3.12.10
-- **Bildschirm**: 1024x768 Pixel
-- **FPS**: 60
-- **Steine**: 60 (6x10 Grid)
-- **Balls**: 2 (einer pro Spieler)
-
-## 🎨 Spielmechanik
-
-- **Punkte**: 100 Punkte pro Stein, 20 Punkte für Teil-Treffer
-- **Punktabzug**: -50 Punkte wenn ein Ball den Bildschirm verlässt
-- **Game Over**: Wenn alle Steine zerstört sind
-- **Sieg**: Spieler mit den meisten Punkten gewinnt
-
-## 📁 Dateistruktur
-
-```
-Psykanoid/
-├── psykanoid.py          # Hauptspiel-Datei
-├── README.md             # Diese Datei
-├── .venv/                # Virtuelle Umgebung
-├── dist/
-│   └── Psykanoid.exe     # Standalone exe
-└── build/                # Build-Verzeichnis
-```
-
-## 🐛 Fehlerbehebung
-
-### Pygame nicht gefunden
 ```bash
-.venv\Scripts\python.exe -m pip install pygame
+.venv\Scripts\python.exe launcher.py
 ```
 
-### NumPy nicht gefunden (für Sounds)
+## Tests
+
+Die Regressionstests laufen ohne sichtbares Fenster und benötigen kein Audiogerät:
+
 ```bash
-.venv\Scripts\python.exe -m pip install numpy
+set SDL_VIDEODRIVER=dummy
+set SDL_AUDIODRIVER=dummy
+python -m unittest discover -s psykanoid/tests -p "test_*.py" -v
 ```
 
-### Konsolenfenster erscheint
-Stellen Sie sicher, dass `--windowed` bei der PyInstaller-Kompilierung verwendet wird.
+Geprüft werden unter anderem Start und Rendering, Paddle-Grenzen, Ball-/Lebenszuordnung, echte Kreiskollisionen, Brick-Reaktion, Launch-Verhalten, Pause/Reset und das Audioformat.
 
-## 📞 Support
+## Technik
 
-Bei Fragen oder Problemen können Sie ein Issue auf GitHub erstellen.
+- Python 3.10–3.12
+- Pygame 2.6+
+- Logische Auflösung: 1024 × 768, skalierbares Fenster mit Fallback
+- Gameplay: feste 60-Hz-Simulation
+- Menüs/Pause: ressourcenschonende 30 FPS
+- Version: **1.1.0**
 
----
+## Standalone-EXE
 
-**Viel Spaß beim Spielen!** 🎉
+Ein reproduzierbarer Windows-Build kann mit PyInstaller erzeugt werden:
+
+```bash
+python -m pip install -r requirements-build.txt
+python -m PyInstaller --onefile --windowed --name Psykanoid psykanoid/psykanoid.py
+```
+
+Die Ausgabe liegt anschließend unter `dist/Psykanoid.exe`.
+
+## Lizenz
+
+Die Lizenzierung gilt projektweit und wird in der Root-Dokumentation angegeben.

@@ -1,128 +1,165 @@
-"""Headless-Verifikation der Karten und der Horde-Spawn-Logik.
+"""Map generation and horde-spawn regressions for PyTank."""
 
-Prüft:
-- Alle Arena- und Missions-Maps generieren ohne Fehler.
-- Spawn-Ecken und Eagle-Zelle sind nicht von Wänden blockiert.
-- Das freie Spielfeld ist (nahezu) vollständig verbunden.
-- Im Horde-Modus erscheinen Gegner über die Telegraph-Warteschlange.
-"""
+from __future__ import annotations
+
 import os
+import random
 import sys
+import unittest
+from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
-import pygame
-
-pygame.init()
+import pygame  # noqa: E402
 
 import pytank  # noqa: E402
-from pytank import Config, GameManager, GameMode, MapGenerator  # noqa: E402
 
-GRID_W = Config.WIDTH // Config.GRID_SIZE
-GRID_H = Config.HEIGHT // Config.GRID_SIZE
-KEY_CELLS = [
-    ("spawn_tl", 2, 2),
-    ("spawn_tr", GRID_W - 3, 2),
-    ("spawn_bl", 2, GRID_H - 3),
-    ("spawn_br", GRID_W - 3, GRID_H - 3),
-    ("eagle", GRID_W // 2, GRID_H - 2),
-]
+GRID_W = pytank.Config.WIDTH // pytank.Config.GRID_SIZE
+GRID_H = pytank.Config.HEIGHT // pytank.Config.GRID_SIZE
+KEY_CELLS = (
+    (2, 2),
+    (GRID_W - 3, 2),
+    (2, GRID_H - 3),
+    (GRID_W - 3, GRID_H - 3),
+    (GRID_W // 2, GRID_H - 2),
+)
 
 
-def _blocked_grid(walls):
+def blocked_grid(walls):
     blocked = [[False] * GRID_W for _ in range(GRID_H)]
-    for gy in range(GRID_H):
-        for gx in range(GRID_W):
-            cell = pygame.Rect(gx * Config.GRID_SIZE, gy * Config.GRID_SIZE,
-                               Config.GRID_SIZE, Config.GRID_SIZE)
-            for wall in walls:
-                if cell.colliderect(wall.rect):
-                    blocked[gy][gx] = True
-                    break
+    for grid_y in range(GRID_H):
+        for grid_x in range(GRID_W):
+            cell = pygame.Rect(
+                grid_x * pytank.Config.GRID_SIZE,
+                grid_y * pytank.Config.GRID_SIZE,
+                pytank.Config.GRID_SIZE,
+                pytank.Config.GRID_SIZE,
+            )
+            blocked[grid_y][grid_x] = any(cell.colliderect(wall.rect) for wall in walls)
     return blocked
 
 
-def _connected_ratio(blocked):
-    total_open = sum(1 for y in range(GRID_H) for x in range(GRID_W) if not blocked[y][x])
-    if total_open == 0:
-        return 0.0, False
-    start = (GRID_W // 2, GRID_H // 2)
-    if blocked[start[1]][start[0]]:
-        # Nächste offene Zelle zur Mitte suchen.
-        found = None
-        for y in range(GRID_H):
-            for x in range(GRID_W):
-                if not blocked[y][x]:
-                    found = (x, y)
-                    break
-            if found:
-                break
-        if not found:
-            return 0.0, False
-        start = found
+def connected_ratio(blocked):
+    open_cells = {
+        (x, y) for y in range(GRID_H) for x in range(GRID_W) if not blocked[y][x]
+    }
+    if not open_cells:
+        return 0.0
+
+    start = min(
+        open_cells,
+        key=lambda point: abs(point[0] - GRID_W // 2) + abs(point[1] - GRID_H // 2),
+    )
     seen = {start}
     stack = [start]
     while stack:
         x, y = stack.pop()
-        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-            if 0 <= nx < GRID_W and 0 <= ny < GRID_H and not blocked[ny][nx] and (nx, ny) not in seen:
-                seen.add((nx, ny))
-                stack.append((nx, ny))
-    return len(seen) / total_open, True
+        for neighbor in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if neighbor in open_cells and neighbor not in seen:
+                seen.add(neighbor)
+                stack.append(neighbor)
+    return len(seen) / len(open_cells)
 
 
-def test_maps_generate_and_playable():
-    all_maps = list(Config.MAP_ORDER) + list(Config.MISSION_ORDER)
-    problems = []
-    for map_key in all_maps:
-        for seed in (1, 7, 42):
-            walls = MapGenerator(map_key, seed=seed).generate()
-            assert walls is not None, f"{map_key}: generate() lieferte None"
-            blocked = _blocked_grid(walls)
-            for label, gx, gy in KEY_CELLS:
-                if blocked[gy][gx]:
-                    problems.append(f"{map_key} seed={seed}: {label} ({gx},{gy}) blockiert")
-            ratio, has_open = _connected_ratio(blocked)
-            if not has_open or ratio < 0.95:
-                problems.append(f"{map_key} seed={seed}: verbunden {ratio:.0%} (<95%)")
-    assert not problems, "Karten-Probleme:\n  " + "\n  ".join(problems)
-    print(f"OK: {len(all_maps)} Maps generiert, Spawns/Eagle frei, Feld verbunden.")
+class MapTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        pygame.quit()
 
+    def test_all_maps_are_connected_and_keep_key_cells_open(self) -> None:
+        map_keys = (*pytank.Config.MAP_ORDER, *pytank.Config.MISSION_ORDER)
+        for map_key in map_keys:
+            for seed in (1, 7, 42):
+                with self.subTest(map=map_key, seed=seed):
+                    walls = pytank.MapGenerator(map_key, seed=seed).generate()
+                    blocked = blocked_grid(walls)
+                    self.assertTrue(
+                        all(not blocked[y][x] for x, y in KEY_CELLS),
+                    )
+                    self.assertGreaterEqual(connected_ratio(blocked), 0.95)
 
-def test_horde_telegraph_spawning():
-    game = GameManager()
-    game.difficulty = pytank.Difficulty.EASY
-    game.reset_game(GameMode.HORDE, "classic")
-    game.game_state = pytank.GameState.PLAYING
-    # Welle 1 anstoßen (next_wave setzt enemies_to_spawn).
-    game.wave_manager.next_wave()
+    def test_initial_spawns_are_collision_free_and_outside_hud(self) -> None:
+        game = pytank.GameManager()
+        game.sound_manager._sound_available = False
+        random.seed(2026)
+        modes_and_maps = (
+            (pytank.GameMode.FFA, pytank.Config.MAP_ORDER),
+            (pytank.GameMode.HORDE, pytank.Config.MAP_ORDER),
+            (pytank.GameMode.MISSIONS, pytank.Config.MISSION_ORDER),
+        )
 
-    seen_enemy_or_pending = False
-    for _ in range(200):
+        for mode, map_keys in modes_and_maps:
+            for coop in (False, True):
+                for map_key in map_keys:
+                    with self.subTest(mode=mode, coop=coop, map=map_key):
+                        game.coop_enabled = coop
+                        game.reset_game(mode, map_key)
+                        entities = game.players + game.enemies
+                        self.assertEqual(len(game.players), 2 if coop else 1)
+                        self.assertFalse(
+                            any(
+                                first.rect.colliderect(second.rect)
+                                for index, first in enumerate(entities)
+                                for second in entities[index + 1 :]
+                            )
+                        )
+                        self.assertFalse(
+                            any(
+                                entity.rect.colliderect(wall.rect)
+                                for entity in entities
+                                for wall in game.walls
+                            )
+                        )
+                        self.assertTrue(
+                            all(260 <= player.rect.y < 1000 for player in game.players)
+                        )
+
+        game.sound_manager.stop_music()
+
+    def test_seeded_generation_is_deterministic(self) -> None:
+        first = pytank.MapGenerator("industrial", seed=23).generate()
+        second = pytank.MapGenerator("industrial", seed=23).generate()
+        first_layout = [(wall.rect.copy(), wall.wall_type) for wall in first]
+        second_layout = [(wall.rect.copy(), wall.wall_type) for wall in second]
+        self.assertEqual(first_layout, second_layout)
+
+    def test_seeded_preview_generation_does_not_reseed_gameplay_rng(self) -> None:
+        random.seed(193)
+        expected = random.random()
+        random.seed(193)
+
+        pytank.MapGenerator("desert", seed=7).generate()
+
+        self.assertEqual(random.random(), expected)
+
+    def test_horde_telegraph_spawns_and_wave_advances(self) -> None:
+        game = pytank.GameManager()
+        game.sound_manager._sound_available = False
+        game.difficulty = pytank.Difficulty.EASY
+        game.reset_game(pytank.GameMode.HORDE, "classic")
+        game.game_state = pytank.GameState.PLAYING
+
+        appeared = False
+        for _ in range(240):
+            game.update()
+            if game.enemies or game.wave_manager.pending_spawns:
+                appeared = True
+                break
+        self.assertTrue(appeared)
+
+        game.enemies.clear()
+        game.wave_manager.pending_spawns.clear()
+        game.wave_manager.enemies_to_spawn = 0
+        previous_wave = game.wave_manager.current_wave
         game.update()
-        if game.enemies or (game.wave_manager and game.wave_manager.pending_spawns):
-            seen_enemy_or_pending = True
-        if game.game_state != pytank.GameState.PLAYING:
-            break
-    assert seen_enemy_or_pending, "Horde: kein Gegner/Telegraph nach 200 Frames"
-    print(f"OK: Horde-Spawn funktioniert (Eagle HP {game.eagle.health}, "
-          f" Gegner {len(game.enemies)}, wartend {len(game.wave_manager.pending_spawns)}.")
-
-    # Welle abschließen: alle Gegner + Telegraph leeren und enemies_to_spawn=0.
-    game.enemies.clear()
-    game.wave_manager.pending_spawns.clear()
-    game.wave_manager.enemies_to_spawn = 0
-    game.update()
-    assert game.wave_manager.current_wave >= 2, "Horde: Welle ist nicht fortgeschritten"
-    print(f"OK: Welle nach Clear auf {game.wave_manager.current_wave} fortgeschritten.")
-    pygame.quit()
+        self.assertEqual(game.wave_manager.current_wave, previous_wave + 1)
+        game.sound_manager.stop_music()
 
 
 if __name__ == "__main__":
-    test_maps_generate_and_playable()
-    pygame.init()
-    test_horde_telegraph_spawning()
-    print("Alle Karten-/Horde-Tests erfolgreich!")
+    unittest.main()
