@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import sys
@@ -171,6 +172,103 @@ class GameTests(unittest.TestCase):
         self.assertEqual(pygame.mixer.get_init(), (44100, -16, 1))
         sound = self.game.sound_manager.sounds["paddle_hit"]
         self.assertAlmostEqual(sound.get_length(), 0.08, delta=0.015)
+
+    def _solo_ball(self):
+        self.game.game_mode = "SINGLEPLAYER"
+        self.game._start_run()
+        ball = self.game.balls[0]
+        ball.launched = True
+        return ball
+
+    def test_fast_ball_does_not_tunnel_through_brick_corner(self):
+        ball = self._solo_ball()
+        target = game_module.Brick(252, 103, game_module.COLOR_P1, max_hits=2)
+        spare = game_module.Brick(700, 103, game_module.COLOR_P1, max_hits=2)
+        self.game.bricks = [target, spare]
+        ball.x, ball.y = 331.2, 138.5
+        ball.prev_y = ball.y
+        ball.dx, ball.dy = 1.5, -11.91
+
+        for _ in range(4):
+            self.game._update_playing()
+
+        self.assertEqual(target.hits, 1)
+        self.assertGreater(ball.dy, 0)
+
+    def test_corner_bounce_never_leaves_ball_nearly_horizontal(self):
+        ball = self._solo_ball()
+        brick = game_module.Brick(400, 235, game_module.COLOR_P1, max_hits=2)
+        self.game.bricks = [brick]
+        speed = 8.0
+        angle = math.radians(0.12 * 60)
+        velocity = (speed * math.sin(angle), -speed * math.cos(angle))
+        normal = (-speed - velocity[0], -velocity[1])
+        length = math.hypot(*normal)
+        normal = (normal[0] / length, normal[1] / length)
+        ball.x = brick.rect.left + 7 * normal[0]
+        ball.y = brick.rect.bottom + 7 * normal[1]
+        ball.dx, ball.dy = velocity
+
+        self.game._handle_collisions()
+
+        self.assertGreaterEqual(abs(ball.dy), 0.2 * math.hypot(ball.dx, ball.dy))
+
+    def test_ball_below_paddle_top_is_not_rescued(self):
+        ball = self._solo_ball()
+        self.game.bricks = [game_module.Brick(700, 103, game_module.COLOR_P1, 2)]
+        paddle = self.game.paddles[0]
+        ball.x = float(paddle.rect.right + 5)
+        ball.y = float(paddle.rect.top + 6)
+        ball.prev_y = ball.y
+        ball.dx, ball.dy = -2.0, 3.0
+
+        self.game._update_playing()
+
+        self.assertGreater(ball.y, paddle.rect.top)
+        self.assertGreater(ball.dy, 0)
+
+    def test_fire_key_cannot_skip_fresh_game_over_screen(self):
+        self.game.game_mode = "SINGLEPLAYER"
+        self.game._start_run()
+        self.game.lives[1] = 0
+        self.game._check_game_over()
+        self.assertEqual(self.game.state, "GAME_OVER")
+
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE, mod=0))
+        self.game._handle_events()
+        self.assertEqual(self.game.state, "GAME_OVER")
+
+        self.game.game_over_ticks -= game_module.GAME_OVER_INPUT_LOCK_MS
+        pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_SPACE, mod=0))
+        self.game._handle_events()
+        self.assertEqual(self.game.state, "PLAYING")
+
+    def test_every_level_layout_is_clearable(self):
+        for level in range(1, 2 * len(game_module.LEVEL_PATTERNS) + 1):
+            bricks = game_module.build_level_bricks(level)
+            self.assertTrue(bricks, level)
+            self.assertTrue(all(1 <= brick.max_hits <= 3 for brick in bricks))
+            self.assertTrue(
+                all(
+                    brick.rect.top > game_module.TOP_BAR_HEIGHT
+                    and brick.rect.bottom < game_module.PADDLE_Y
+                    for brick in bricks
+                )
+            )
+
+    def test_all_scenes_render_with_effects(self):
+        ball = self._solo_ball()
+        self.game.level = 4
+        self.game._build_level()
+        ball = self.game.balls[0]
+        ball.launch()
+        for brick in list(self.game.bricks)[:3]:
+            self.game._destroy_brick(brick, ball)
+        self.game._lose_life(ball)
+        for state in ("PLAYING", "PAUSED", "GAME_OVER", "MENU"):
+            self.game.state = state
+            self.game._draw()
+        self.assertLessEqual(len(self.game.particles), game_module.MAX_PARTICLES)
 
 
 def tearDownModule():

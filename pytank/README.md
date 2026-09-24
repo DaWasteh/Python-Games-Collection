@@ -13,6 +13,8 @@ PyTank ist eine große lokale 2D-Tank-Arena in Python/Pygame. Das Spiel kombinie
 - **Powerups:** Shield, Double Shot und Repair
 - **Präzise Bewegung:** Subpixel-Reste bleiben auch bei langsamen Gegnern und diagonalen Projektilen erhalten
 - **Moderne Oberfläche:** skalierbares Fenster, Fullscreen-Fallback, Maus, Touch, Tastaturfokus und gut lesbares HUD
+- **Neue Grafik (1.2):** rotierte Panzer mit animierten Ketten, Pseudo-3D-Wände mit Schattenwurf, Kettenspuren, Brandflecken und Schutt, Mündungsfeuer, Explosionen mit Licht und Druckwelle
+- **Mitdenkendes HUD:** Panels werden transparent, sobald ein Panzer darunter fährt; Wellen-Ansagen und Endscreens mit Statistik
 - **Ressourcenschonend:** feste 60-Hz-Simulation, 30 FPS in ruhenden Zuständen, Font-/Text-/Panel-/Partikel-Caches und harte Entity-Limits
 - **Kein Asset-Ordner nötig:** Sounds, Texturen und Effekte entstehen zur Laufzeit
 
@@ -28,7 +30,8 @@ PyTank ist eine große lokale 2D-Tank-Arena in Python/Pygame. Das Spiel kombinie
 
 - Solo oder lokal zu zweit.
 - Gegner erscheinen erst nach einem sichtbaren Warnmarker.
-- Die Basis besitzt fünf Trefferpunkte und wird zwischen Wellen teilweise repariert.
+- Die Basis besitzt fünf Trefferpunkte und wird nach jeder Welle teilweise repariert.
+- Kein Zeitlimit: Die zehn Wellen sind die Uhr.
 - Die Anzahl gleichzeitig aktiver Gegner ist begrenzt; spätere Wellen werden anspruchsvoller.
 
 ### Missionen
@@ -75,13 +78,15 @@ Während eines Briefings ist die Simulation eingefroren. `Enter`, Leertaste, Kli
 | Musik leiser / lauter | `V` / `C` |
 | Effekte leiser / lauter | `B` / `N` |
 | Vorherige Lautstärken stummschalten / wiederherstellen | `M` |
-| Vollbild | `F`, `F11` oder `Alt` + `Enter` |
+| Vollbild | `F11` oder `Alt` + `Enter` (`F` nur in Menüs, weil es neben `D` liegt) |
+
+Nach einem Lebensverlust ist der Panzer eine halbe Sekunde eingefroren und danach 2,5 Sekunden unverwundbar beweglich. Sieg- und Game-Over-Screen ignorieren die Feuertasten in den ersten Momenten, damit das Ergebnis sichtbar bleibt.
 
 Im Pausemenü setzt `Esc`/`P` fort, `R` startet die Runde neu und `Q` kehrt zum Hauptmenü zurück. Die beiden Audioregler unten rechts reagieren auch auf Maus und Touch. Bei Fokusverlust pausiert das Spiel automatisch.
 
 ## Installation
 
-Unterstützt und in CI geprüft: Python **3.10 bis 3.12** mit Pygame 2.6.1 oder neuer innerhalb der 2.x-Reihe.
+Unterstützt und in CI geprüft: Python **3.10 bis 3.14**. Bis 3.13 wird Pygame 2.6.1 (2.x-Reihe) verwendet, ab 3.14 automatisch das API-kompatible `pygame-ce`.
 
 Vom Root-Verzeichnis der Collection:
 
@@ -114,7 +119,7 @@ Headless unter Linux/macOS:
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python -m unittest discover -s pytank/tests -v
 ```
 
-Mehr als 20 PyTank-Regressionstests prüfen unter anderem:
+Über 40 PyTank-Regressionstests prüfen unter anderem:
 
 - Start und Rendering aller Ansichten
 - stabile Font-/Text-Caches
@@ -125,6 +130,10 @@ Mehr als 20 PyTank-Regressionstests prüfen unter anderem:
 - Co-op-Eliminierung und Friendly Fire
 - Briefing-Pause und Partikellimit
 - echtes 16-Bit-Stereoformat, Mixerkanäle, LRU-Cache und exakte Mute-Wiederherstellung
+- keine Neusynthese bei Lautstärkeänderungen
+- KI-Wegpunkte außerhalb von Wänden und Auflösen blockierter Patrouillen
+- Respawn-Schutz, Endscreen-Eingabesperre, Missions-Startabstand und letzter Wellenbonus
+- Effekt-, Popup- und Decal-Limits
 
 ## Windows-EXE
 
@@ -143,7 +152,7 @@ Die Ausgabe liegt unter `pytank/dist/PyTank.exe`. Getaggte Releases werden zusä
 - Simulation: feste **60 Hz** mit begrenztem Aufholbudget
 - Menüs, Pause und Endansichten: **30 FPS**
 - Mixer: 16-Bit, 48 kHz, Stereo; 24 Playback-Kanäle
-- Version: **1.1.0**
+- Version: **1.2.0**
 
 ## Lizenz
 

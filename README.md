@@ -13,11 +13,11 @@ Zwei vollständig lokale Pygame-Spiele mit einem gemeinsamen, übersichtlichen L
 
 ## Voraussetzungen
 
-- Python **3.10 bis 3.12**
+- Python **3.10 bis 3.14** (ab 3.14 automatisch mit dem API-kompatiblen `pygame-ce`)
 - Windows, Linux oder macOS mit funktionierender Pygame-Anzeige
 - Für die Windows-EXE-Builds: Python 3.12 und PyInstaller
 
-Die CI validiert jede Änderung unter Python 3.10, 3.11 und 3.12. Python 3.14 wird für dieses Release nicht zugesichert, da eine passende Pygame-Installation nicht in jeder Umgebung verfügbar ist.
+Die CI validiert jede Änderung unter Python 3.10, 3.11, 3.12, 3.13 und 3.14. Für Python 3.14 gibt es kein Wheel von Pygame 2.6.1; `requirements.txt` installiert dort per Environment-Marker automatisch `pygame-ce`, das dieselbe `import pygame`-API bereitstellt.
 
 ## Installation
 
@@ -89,7 +89,7 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python -m unittest discover -s pytan
 
 Unter Windows können die Variablen in PowerShell mit `$env:SDL_VIDEODRIVER="dummy"` und `$env:SDL_AUDIODRIVER="dummy"` gesetzt werden.
 
-Die Regressionstests decken unter anderem Kollisionen, Mehrspieler-Lebenszyklen, Co-op-Eliminierung, Kartenkonnektivität, Audioformat, Mute-Wiederherstellung, Ressourcenlimits, Headless-Rendering und den Launcher-Exitcode ab.
+Die Regressionstests decken unter anderem Kollisionen (inklusive Tunneling bei hohem Balltempo), Mehrspieler-Lebenszyklen, Co-op-Eliminierung, Kartenkonnektivität, KI-Patrouillen, Spawn-Abstände, Audioformat und Sound-Cache, Mute-Wiederherstellung, Ressourcenlimits, Headless-Rendering sowie Doppelstart-Schutz und Exitcodes des Launchers ab.
 
 ## Windows-Builds
 
@@ -123,7 +123,7 @@ Bei einem `v*`-Tag erstellt die GitHub-Actions-Pipeline beide Windows-EXEs, star
 
 ## Version
 
-Aktueller Release-Stand: **1.1.0** (`v1.1`). Details stehen im [Changelog](CHANGELOG.md).
+Aktueller Release-Stand: **1.2.0** (`v1.2`). Details stehen im [Changelog](CHANGELOG.md).
 
 ## Lizenz
 

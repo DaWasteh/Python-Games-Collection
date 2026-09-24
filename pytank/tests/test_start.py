@@ -30,7 +30,7 @@ class GameLifecycleTests(unittest.TestCase):
         pygame.quit()
 
     def test_version_and_logical_display_size(self) -> None:
-        self.assertEqual(pytank.VERSION, "1.1.0")
+        self.assertEqual(pytank.VERSION, "1.2.0")
         self.assertEqual(
             self.game.screen.get_size(),
             (pytank.Config.WIDTH, pytank.Config.HEIGHT),

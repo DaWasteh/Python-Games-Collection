@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -75,8 +77,49 @@ class LauncherTests(unittest.TestCase):
         }
 
         launcher.draw_menu(screen, fonts, 0, ("Bereit", True))
+        launcher.draw_menu(screen, fonts, 1, ("Fehler", False), tick=2.5)
 
         self.assertEqual(screen.get_size(), (launcher.WIDTH, launcher.HEIGHT))
+
+    def _run_main_with_events(self, *keys):
+        pygame.display.init()
+        for key in keys:
+            pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0))
+
+    def test_second_confirm_in_same_frame_does_not_relaunch(self) -> None:
+        launched = []
+
+        def fake_run(game):
+            launched.append(game.title)
+            return 0
+
+        def quit_after_draw(*_args, **_kwargs):
+            pygame.event.post(pygame.event.Event(pygame.QUIT))
+
+        self._run_main_with_events(pygame.K_RETURN, pygame.K_SPACE)
+        with (
+            mock.patch.object(sys, "argv", ["launcher.py"]),
+            mock.patch.object(launcher, "run_game", fake_run),
+            mock.patch.object(launcher, "draw_menu", quit_after_draw),
+        ):
+            status = launcher.main()
+
+        self.assertEqual(launched, ["Psykanoid"])
+        self.assertEqual(status, 0)
+
+    def test_failed_window_reopen_reports_error_exit_code(self) -> None:
+        self._run_main_with_events(pygame.K_RETURN)
+        with (
+            mock.patch.object(sys, "argv", ["launcher.py"]),
+            mock.patch.object(launcher, "run_game", return_value=0),
+            mock.patch.object(
+                launcher, "_reopen_launcher_window", side_effect=RuntimeError("x")
+            ),
+            redirect_stderr(io.StringIO()),
+        ):
+            status = launcher.main()
+
+        self.assertEqual(status, 1)
 
 
 if __name__ == "__main__":

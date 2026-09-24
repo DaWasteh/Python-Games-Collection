@@ -6,11 +6,12 @@ import threading
 import warnings
 from collections import OrderedDict, deque
 from functools import lru_cache
+from itertools import pairwise
 from typing import TypedDict
 
 import pygame
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 UI_FONT = "segoeui,dejavusans,arial"
 Color = tuple[int, int, int]
 
@@ -54,15 +55,6 @@ def cached_ring_sprite(radius, color, alpha=255, width=2):
     return sprite
 
 
-@lru_cache(maxsize=48)
-def cached_shadow_sprite(width, height, alpha=90):
-    width = max(1, int(width))
-    height = max(1, int(height))
-    sprite = pygame.Surface((width, height), pygame.SRCALPHA)
-    pygame.draw.ellipse(sprite, (0, 0, 0, alpha), sprite.get_rect())
-    return sprite
-
-
 @lru_cache(maxsize=64)
 def cached_panel_sprite(width, height, border_color, fill, radius=14):
     """Gecachte Glasflaeche fuer HUD- und Menue-Panels."""
@@ -86,12 +78,469 @@ def cached_fill_sprite(width, height, fill, radius=0):
     return sprite
 
 
-def draw_soft_shadow(surface, x, y, width, height, alpha=90):
-    """Blittet einen gecachten weichen Ellipsen-Schatten."""
-    surface.blit(
-        cached_shadow_sprite(int(width), int(height), int(alpha)),
-        (int(x), int(y)),
+def mix(color_a, color_b, factor):
+    """Lineare Interpolation zwischen zwei RGB-Farben."""
+    factor = max(0.0, min(1.0, factor))
+    return tuple(int(color_a[i] + (color_b[i] - color_a[i]) * factor) for i in range(3))
+
+
+def scale_color(color, factor):
+    """Skaliert eine Farbe fuer additive Lichtflaechen."""
+    return tuple(max(0, min(255, int(c * factor))) for c in color[:3])
+
+
+def _quantize(value, steps=16):
+    """Rundet Effektstaerken, damit gecachte Sprites wiederverwendet werden."""
+    return round(max(0.0, min(1.0, value)) * steps) / steps
+
+
+@lru_cache(maxsize=256)
+def _glow_sprite(radius, color, strength=1.0):
+    """Weicher radialer Lichtfleck fuer ``BLEND_RGB_ADD`` (Schwarz addiert nichts)."""
+    radius = max(2, int(radius))
+    sprite = pygame.Surface((radius * 2 + 1, radius * 2 + 1))
+    sprite.fill((0, 0, 0))
+    for r in range(radius, 0, -1):
+        falloff = 1.0 - r / radius
+        pygame.draw.circle(
+            sprite,
+            scale_color(color, strength * falloff * falloff),
+            (radius, radius),
+            r,
+        )
+    return sprite
+
+
+def add_glow(target, x, y, radius, color, strength=1.0):
+    """Additives Licht zentriert auf ``(x, y)``."""
+    radius = max(2, int(radius))
+    radius -= radius % 2
+    sprite = _glow_sprite(radius, tuple(color[:3]), _quantize(strength))
+    target.blit(
+        sprite,
+        (int(x) - radius, int(y) - radius),
+        special_flags=pygame.BLEND_RGB_ADD,
     )
+
+
+@lru_cache(maxsize=160)
+def _soft_blob(radius, color, alpha):
+    """Weicher Alpha-Kreis (Rauch, Schatten, Brandflecken)."""
+    radius = max(2, int(radius))
+    sprite = pygame.Surface((radius * 2 + 1, radius * 2 + 1), pygame.SRCALPHA)
+    for r in range(radius, 0, -1):
+        falloff = (1.0 - r / radius) ** 0.8
+        pygame.draw.circle(
+            sprite,
+            (*color[:3], int(alpha * falloff)),
+            (radius, radius),
+            r,
+        )
+    return sprite
+
+
+def blit_soft_blob(target, x, y, radius, color, alpha):
+    radius = max(2, int(radius))
+    radius -= radius % 2
+    sprite = _soft_blob(radius, tuple(color[:3]), int(alpha) // 8 * 8)
+    target.blit(sprite, (int(x) - radius, int(y) - radius))
+
+
+def rounded_gradient(width, height, top, bottom, radius=0, alpha=255):
+    """Vertikaler Farbverlauf mit abgerundeten Ecken als Alpha-Flaeche."""
+    width, height = max(1, int(width)), max(1, int(height))
+    surface = pygame.Surface((width, height), pygame.SRCALPHA)
+    for y in range(height):
+        color = mix(top, bottom, y / max(1, height - 1))
+        pygame.draw.line(surface, (*color, alpha), (0, y), (width - 1, y))
+    if radius:
+        mask = pygame.Surface((width, height), pygame.SRCALPHA)
+        pygame.draw.rect(
+            mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius
+        )
+        surface.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    return surface
+
+
+def silhouette(surface, rgba=(0, 0, 0, 110)):
+    """Einfarbige Kopie mit identischer Form (fuer Schatten und Treffer-Blitze)."""
+    shadow = surface.copy()
+    shadow.fill((0, 0, 0), special_flags=pygame.BLEND_RGB_MULT)
+    shadow.fill(rgba[:3], special_flags=pygame.BLEND_RGB_ADD)
+    shadow.fill((255, 255, 255, rgba[3]), special_flags=pygame.BLEND_RGBA_MULT)
+    return shadow
+
+
+# ============================================================================
+# PANZER-GRAFIK: vorgerenderte, rotierte Sprites statt Rechtecken
+# ============================================================================
+TANK_ART_SCALE = 2
+TANK_CANVAS = 136
+TANK_ANGLE_STEP = 5
+TREAD_FRAMES = 4
+
+# (Wannenlaenge, Breite inkl. Ketten, Kettenbreite) in 2x-Pixeln.
+TANK_DIMENSIONS = {
+    "player": (78, 66, 17),
+    "scout": (72, 56, 13),
+    "gunner": (78, 66, 17),
+    "brute": (86, 76, 19),
+}
+
+
+def _tank_paint(color):
+    """Lackfarbe: Spielerfarben leicht entsaettigt, damit Metall glaubwuerdig wirkt."""
+    return mix(color, (92, 96, 104), 0.2)
+
+
+def _draw_tread(surface, rect, frame):
+    """Kette mit Glieder-Animation (Phase = frame)."""
+    pygame.draw.rect(surface, (22, 24, 28), rect.inflate(2, 2), border_radius=6)
+    pygame.draw.rect(surface, (48, 51, 58), rect, border_radius=6)
+    pygame.draw.line(
+        surface,
+        (86, 90, 100),
+        (rect.left + 4, rect.top + 2),
+        (rect.right - 5, rect.top + 2),
+        2,
+    )
+    step = 8
+    offset = frame * step // TREAD_FRAMES
+    for x in range(rect.left + 3 - step + offset, rect.right - 2, step):
+        if x < rect.left + 3:
+            continue
+        pygame.draw.line(
+            surface, (28, 30, 35), (x, rect.top + 3), (x, rect.bottom - 3), 3
+        )
+        pygame.draw.line(
+            surface,
+            (70, 74, 82),
+            (x + 2, rect.top + 4),
+            (x + 2, rect.bottom - 4),
+            1,
+        )
+    pygame.draw.rect(surface, (18, 19, 22), rect, 1, border_radius=6)
+
+
+def _build_hull(style, color, frame):
+    size = TANK_CANVAS
+    surface = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = cy = size // 2
+    length, width, tread = TANK_DIMENSIONS[style]
+    paint = _tank_paint(color)
+    left = cx - length // 2
+    top = cy - width // 2
+
+    upper = pygame.Rect(left, top, length, tread)
+    lower = pygame.Rect(left, top + width - tread, length, tread)
+    _draw_tread(surface, upper, frame)
+    _draw_tread(surface, lower, frame)
+
+    body = pygame.Rect(left + 5, top + tread - 5, length - 10, width - 2 * tread + 10)
+    if style == "scout":
+        body = pygame.Rect(left + 3, top + tread - 3, length - 6, width - 2 * tread + 6)
+    surface.blit(
+        rounded_gradient(
+            body.width, body.height, lighten(paint, 55), darken(paint, 55), 9
+        ),
+        body.topleft,
+    )
+
+    # Keilfoermige Frontpanzerung (Richtung +x) mit Lichtkante.
+    front = [
+        (body.right - 16, body.top + 3),
+        (body.right - 2, body.top + 10),
+        (body.right - 2, body.bottom - 10),
+        (body.right - 16, body.bottom - 3),
+    ]
+    pygame.draw.polygon(surface, lighten(paint, 30), front)
+    pygame.draw.line(
+        surface,
+        lighten(paint, 95),
+        (body.right - 3, body.top + 11),
+        (body.right - 3, body.bottom - 11),
+        2,
+    )
+
+    # Motorabdeckung mit Lueftungsgitter am Heck.
+    grille = pygame.Rect(body.left + 5, body.top + 9, 14, body.height - 18)
+    pygame.draw.rect(surface, darken(paint, 85), grille, border_radius=3)
+    for gy in range(grille.top + 4, grille.bottom - 2, 5):
+        pygame.draw.line(
+            surface,
+            darken(paint, 125),
+            (grille.left + 3, gy),
+            (grille.right - 3, gy),
+            2,
+        )
+
+    # Panzerplatten-Fugen.
+    pygame.draw.line(
+        surface,
+        darken(paint, 70),
+        (body.left + 24, body.top + 4),
+        (body.left + 24, body.bottom - 4),
+        1,
+    )
+    pygame.draw.line(
+        surface,
+        darken(paint, 70),
+        (body.right - 18, body.top + 4),
+        (body.right - 18, body.bottom - 4),
+        1,
+    )
+
+    if style == "player":
+        # Rennstreifen in Teamfarbe.
+        stripe = pygame.Rect(body.left + 22, cy - 4, body.width - 38, 8)
+        pygame.draw.rect(surface, lighten(color, 60), stripe, border_radius=3)
+        pygame.draw.rect(surface, darken(color, 60), stripe, 1, border_radius=3)
+    elif style == "brute":
+        # Schwere Seitenschuerzen mit Nieten ueber den Ketten.
+        for skirt in (
+            pygame.Rect(left + 10, top - 1, length - 22, 10),
+            pygame.Rect(left + 10, top + width - 9, length - 22, 10),
+        ):
+            surface.blit(
+                rounded_gradient(
+                    skirt.width,
+                    skirt.height,
+                    lighten(paint, 25),
+                    darken(paint, 70),
+                    3,
+                ),
+                skirt.topleft,
+            )
+            pygame.draw.rect(surface, darken(paint, 110), skirt, 1, border_radius=3)
+            for rx in range(skirt.left + 6, skirt.right - 3, 12):
+                pygame.draw.circle(surface, lighten(paint, 80), (rx, skirt.centery), 2)
+        # Rammsporn an der Front.
+        pygame.draw.polygon(
+            surface,
+            (70, 72, 78),
+            [
+                (body.right - 2, cy - 14),
+                (body.right + 7, cy),
+                (body.right - 2, cy + 14),
+            ],
+        )
+    elif style == "scout":
+        # Leichte Seitenleisten fuer die schlanke Silhouette.
+        for y in (body.top + 5, body.bottom - 7):
+            pygame.draw.line(
+                surface,
+                lighten(paint, 70),
+                (body.left + 26, y),
+                (body.right - 20, y),
+                2,
+            )
+    else:
+        for rx, ry in (
+            (body.left + 30, body.top + 6),
+            (body.left + 30, body.bottom - 7),
+            (body.right - 24, body.top + 6),
+            (body.right - 24, body.bottom - 7),
+        ):
+            pygame.draw.circle(surface, lighten(paint, 70), (rx, ry), 2)
+
+    # Scheinwerfer vorne.
+    for ly in (body.top + 6, body.bottom - 7):
+        pygame.draw.circle(surface, (255, 244, 200), (body.right - 6, ly), 3)
+    pygame.draw.rect(surface, darken(paint, 120), body, 2, border_radius=9)
+    return surface
+
+
+def _build_turret(style, color):
+    size = TANK_CANVAS
+    surface = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = cy = size // 2
+    paint = _tank_paint(color)
+    barrel_dark = (58, 62, 70)
+    barrel_light = (150, 156, 168)
+
+    def barrel(y_offset, thickness, length):
+        rect = pygame.Rect(cx + 8, cy + y_offset - thickness // 2, length, thickness)
+        surface.blit(
+            rounded_gradient(
+                rect.width, rect.height, barrel_light, barrel_dark, thickness // 2
+            ),
+            rect.topleft,
+        )
+        pygame.draw.rect(surface, (28, 30, 34), rect, 1, border_radius=thickness // 2)
+        brake = pygame.Rect(rect.right - 10, rect.centery - thickness // 2 - 3, 11, 0)
+        brake.height = thickness + 6
+        pygame.draw.rect(surface, (44, 47, 54), brake, border_radius=3)
+        pygame.draw.rect(surface, (20, 21, 24), brake, 1, border_radius=3)
+        pygame.draw.line(
+            surface,
+            (120, 126, 138),
+            (brake.left + 2, brake.top + 2),
+            (brake.right - 3, brake.top + 2),
+            1,
+        )
+
+    if style == "brute":
+        barrel(-9, 10, 54)
+        barrel(9, 10, 54)
+        turret = pygame.Rect(0, 0, 52, 46)
+    elif style == "scout":
+        barrel(0, 7, 58)
+        turret = pygame.Rect(0, 0, 32, 32)
+    elif style == "gunner":
+        barrel(0, 11, 54)
+        turret = pygame.Rect(0, 0, 40, 40)
+    else:
+        barrel(0, 11, 56)
+        turret = pygame.Rect(0, 0, 42, 38)
+    turret.center = (cx - 4, cy)
+
+    radius = turret.height // 2 if style in ("scout", "gunner") else 12
+    surface.blit(
+        rounded_gradient(
+            turret.width,
+            turret.height,
+            lighten(paint, 70),
+            darken(paint, 45),
+            radius,
+        ),
+        turret.topleft,
+    )
+    pygame.draw.rect(surface, darken(paint, 120), turret, 2, border_radius=radius)
+    # Luke und Glanzpunkt.
+    hatch = (turret.centerx - 6, turret.centery - 5)
+    pygame.draw.circle(surface, darken(paint, 60), hatch, 7)
+    pygame.draw.circle(surface, lighten(paint, 40), hatch, 7, 2)
+    pygame.draw.circle(surface, (255, 255, 255), (hatch[0] - 2, hatch[1] - 2), 2)
+    if style == "player":
+        pygame.draw.line(
+            surface,
+            (30, 32, 36),
+            (turret.left + 8, turret.bottom - 6),
+            (turret.left - 10, turret.bottom + 8),
+            2,
+        )
+        pygame.draw.circle(surface, lighten(color, 80), (turret.right - 8, cy), 3)
+    elif style == "brute":
+        for rx, ry in (
+            (turret.left + 6, turret.top + 6),
+            (turret.right - 7, turret.top + 6),
+            (turret.left + 6, turret.bottom - 7),
+            (turret.right - 7, turret.bottom - 7),
+        ):
+            pygame.draw.circle(surface, lighten(paint, 70), (rx, ry), 2)
+    return surface
+
+
+@lru_cache(maxsize=32)
+def _tank_base_sprites(style, color):
+    hulls = tuple(_build_hull(style, color, frame) for frame in range(TREAD_FRAMES))
+    turret = _build_turret(style, color)
+    return (
+        hulls,
+        turret,
+        silhouette(hulls[0], (0, 0, 0, 120)),
+        silhouette(turret, (0, 0, 0, 105)),
+    )
+
+
+@lru_cache(maxsize=1400)
+def _rotated_tank_part(part, style, color, frame, angle):
+    hulls, turret, hull_shadow, turret_shadow = _tank_base_sprites(style, color)
+    source = {
+        "hull": hulls[frame],
+        "turret": turret,
+        "hull_shadow": hull_shadow,
+        "turret_shadow": turret_shadow,
+    }[part]
+    return pygame.transform.rotozoom(source, -angle, 1 / TANK_ART_SCALE)
+
+
+def _snap_angle(angle):
+    return int(round(angle / TANK_ANGLE_STEP) * TANK_ANGLE_STEP) % 360
+
+
+def turn_towards(current, target, max_step):
+    """Dreht einen Winkel auf dem kuerzesten Weg um hoechstens ``max_step``."""
+    delta = (target - current + 180) % 360 - 180
+    if abs(delta) <= max_step:
+        return target % 360
+    return (current + math.copysign(max_step, delta)) % 360
+
+
+def draw_tank_sprite(
+    surface, style, color, center, hull_angle, turret_angle, tread_frame=0
+):
+    """Zeichnet Schatten, Wanne und Turm eines Panzers."""
+    cx, cy = int(center[0]), int(center[1])
+    hull_q = _snap_angle(hull_angle)
+    turret_q = _snap_angle(turret_angle)
+    color = tuple(color[:3])
+    for part, angle, frame, dx, dy in (
+        ("hull_shadow", hull_q, 0, 4, 6),
+        ("hull", hull_q, tread_frame % TREAD_FRAMES, 0, 0),
+        ("turret_shadow", turret_q, 0, 3, 5),
+        ("turret", turret_q, 0, 0, 0),
+    ):
+        sprite = _rotated_tank_part(part, style, color, frame, angle)
+        surface.blit(
+            sprite,
+            (
+                cx + dx - sprite.get_width() // 2,
+                cy + dy - sprite.get_height() // 2,
+            ),
+        )
+
+
+class TankVisual:
+    """Rein visueller Zustand eines Panzers (Wannenwinkel, Kettenphase)."""
+
+    def __init__(self, hull_angle=-90.0) -> None:
+        self.hull_angle = hull_angle % 360
+        self.turret_angle = hull_angle % 360
+        self.last_center = None
+        self.tread_distance = 0.0
+        self.hit_flash = 0
+
+    def track(self, center, turret_target, hull_target=None):
+        """Aktualisiert Winkel aus der tatsaechlichen Bewegung."""
+        moved = 0.0
+        if self.last_center is not None:
+            dx = center[0] - self.last_center[0]
+            dy = center[1] - self.last_center[1]
+            moved = math.hypot(dx, dy)
+            if moved > 0.35 and hull_target is None:
+                hull_target = math.degrees(math.atan2(dy, dx))
+        self.last_center = center
+        if hull_target is not None:
+            self.hull_angle = turn_towards(self.hull_angle, hull_target, 14)
+        self.turret_angle = turn_towards(self.turret_angle, turret_target, 18)
+        self.tread_distance += moved
+        if self.hit_flash > 0:
+            self.hit_flash -= 1
+        return moved
+
+    @property
+    def tread_frame(self):
+        return int(self.tread_distance / 2.2) % TREAD_FRAMES
+
+
+def draw_status_bar(surface, center_x, top, ratio, color, width=34, segments=0):
+    """Kompakte Lebensleiste mit dunklem Rahmen und optionalen Segmenten."""
+    ratio = max(0.0, min(1.0, ratio))
+    back = pygame.Rect(0, 0, width + 4, 8)
+    back.midtop = (int(center_x), int(top))
+    pygame.draw.rect(surface, (8, 10, 16), back, border_radius=4)
+    inner = back.inflate(-4, -4)
+    if ratio > 0:
+        fill = pygame.Rect(inner.x, inner.y, max(2, int(inner.width * ratio)), 4)
+        pygame.draw.rect(surface, color, fill, border_radius=2)
+        pygame.draw.line(
+            surface, lighten(color, 90), fill.topleft, (fill.right - 1, fill.top)
+        )
+    if segments > 1:
+        for index in range(1, segments):
+            x = inner.x + inner.width * index // segments
+            pygame.draw.line(surface, (8, 10, 16), (x, inner.top), (x, inner.bottom))
 
 
 def normalized_touch_to_logical(
@@ -365,15 +814,18 @@ class Config:
     EAGLE_HIT_INVULNERABILITY_FRAMES = 45
     EAGLE_WAVE_REPAIR = 1
 
-    # Respawn Settings
-    RESPAWN_COOLDOWN = 3  # Sekunden
-
     # AI Settings
     AI_REACTION_FRAMES = 15
     AI_SHOOT_ACCURACY = 0.85
     PARTICLE_COUNT_MULTIPLIER = 1
     MAX_PARTICLES = 260
     MAX_BULLETS = 180
+    MAX_EFFECTS = 90
+    MAX_POPUPS = 24
+    MAX_DECALS = 720
+    END_SCREEN_INPUT_LOCK_MS = 650
+    SPAWN_FREEZE_FRAMES = 30
+    SPAWN_PROTECTION_FRAMES = 150
     TEXT_CACHE_MAX = 512
     AMBIENT_VOLUME = 0.08
 
@@ -542,55 +994,99 @@ class BackgroundRenderer:
             if surface is not None
             else pygame.Surface((Config.WIDTH, Config.HEIGHT))
         )
-        surf.fill(theme["base"])
+        surf.fill(self._shift_color(theme["base"], -4))
         tile = theme["tile"]
-        line = theme["line"]
         gs = self.grid_size
+        rng = random.Random(sum(ord(ch) for ch in map_type) * 7919)
 
-        # Pixel-tile pattern with deterministic shade variation.
+        # Bodenplatten mit Fase, feiner Koernung und seltenen Details.
         for y in range(0, Config.HEIGHT, gs):
             for x in range(0, Config.WIDTH, gs):
-                shade = ((x // gs * 9 + y // gs * 13 + len(map_type) * 7) % 13) - 6
-                rect = pygame.Rect(x, y, gs, gs)
-                pygame.draw.rect(surf, self._shift_color(tile, shade), rect)
-                if (x // gs + y // gs) % 5 == 0:
-                    pygame.draw.rect(
-                        surf, self._shift_color(tile, 10), rect.inflate(-18, -18), 1
+                shade = rng.randint(-5, 4) + 5
+                face = self._shift_color(tile, shade)
+                rect = pygame.Rect(x + 1, y + 1, gs - 2, gs - 2)
+                pygame.draw.rect(surf, face, rect)
+                pygame.draw.line(
+                    surf,
+                    self._shift_color(face, 9),
+                    rect.topleft,
+                    (rect.right - 1, rect.top),
+                )
+                pygame.draw.line(
+                    surf,
+                    self._shift_color(face, 5),
+                    rect.topleft,
+                    (rect.left, rect.bottom - 1),
+                )
+                pygame.draw.line(
+                    surf,
+                    self._shift_color(face, -9),
+                    (rect.left, rect.bottom - 1),
+                    (rect.right - 1, rect.bottom - 1),
+                )
+                pygame.draw.line(
+                    surf,
+                    self._shift_color(face, -6),
+                    (rect.right - 1, rect.top),
+                    (rect.right - 1, rect.bottom - 1),
+                )
+                for _ in range(4):
+                    surf.set_at(
+                        (x + rng.randrange(4, gs - 4), y + rng.randrange(4, gs - 4)),
+                        self._shift_color(face, rng.choice((-10, -6, 8))),
                     )
-
-        # Clean grid: visible enough for tactical positioning, not neon-noisy.
-        for x in range(0, Config.WIDTH + 1, gs):
-            pygame.draw.line(surf, line, (x, 0), (x, Config.HEIGHT), 1)
-        for y in range(0, Config.HEIGHT + 1, gs):
-            pygame.draw.line(surf, line, (0, y), (Config.WIDTH, y), 1)
+                roll = rng.random()
+                if roll < 0.07:
+                    for bx, by in ((6, 6), (gs - 7, 6), (6, gs - 7), (gs - 7, gs - 7)):
+                        pygame.draw.circle(
+                            surf, self._shift_color(face, -14), (x + bx, y + by), 2
+                        )
+                        surf.set_at(
+                            (x + bx - 1, y + by - 1), self._shift_color(face, 16)
+                        )
+                elif roll < 0.1:
+                    start = (x + rng.randrange(8, gs - 8), y + rng.randrange(8, gs - 8))
+                    mid = (start[0] + rng.randint(-9, 9), start[1] + rng.randint(5, 12))
+                    end = (mid[0] + rng.randint(-8, 8), mid[1] + rng.randint(4, 10))
+                    pygame.draw.lines(
+                        surf, self._shift_color(face, -16), False, (start, mid, end)
+                    )
+                elif roll < 0.12:
+                    drain = pygame.Rect(0, 0, 18, 12)
+                    drain.center = (x + gs // 2, y + gs // 2)
+                    pygame.draw.rect(
+                        surf, self._shift_color(face, -18), drain, border_radius=3
+                    )
+                    for dx in range(drain.left + 3, drain.right - 2, 4):
+                        pygame.draw.line(
+                            surf,
+                            self._shift_color(face, -30),
+                            (dx, drain.top + 2),
+                            (dx, drain.bottom - 3),
+                        )
 
         self._draw_static_decor(surf, map_type, theme)
 
-        # Atmosphaere ist absichtlich statisch und Teil des Caches. Die alte
-        # Variante allokierte pro Frame eine 1600x1200-RGBA-Flaeche (~7,3 MiB).
-        atmosphere = pygame.Surface((Config.WIDTH, Config.HEIGHT), pygame.SRCALPHA)
+        # Weiche Lichtinseln statt harter Kreise: niedrig aufgeloest gezeichnet
+        # und hochskaliert, dadurch ohne Stufen.
         accent = theme["accent"]
-        pygame.draw.circle(
-            atmosphere,
-            (*accent, 20),
-            (Config.WIDTH // 2, Config.HEIGHT // 2),
-            360,
+        light = pygame.Surface((160, 120))
+        light.fill((0, 0, 0))
+        for fx, fy, radius, color, strength in (
+            (0.5, 0.52, 46, accent, 0.13),
+            (0.2, 0.28, 28, accent, 0.07),
+            (0.8, 0.28, 28, accent, 0.07),
+            (0.22, 0.78, 26, (120, 160, 255), 0.05),
+            (0.78, 0.78, 26, (120, 160, 255), 0.05),
+            (0.5, 0.93, 24, (255, 210, 110), 0.12),
+        ):
+            add_glow(light, fx * 160, fy * 120, radius, color, strength)
+        surf.blit(
+            pygame.transform.smoothscale(light, (Config.WIDTH, Config.HEIGHT)),
+            (0, 0),
+            special_flags=pygame.BLEND_RGB_ADD,
         )
-        pygame.draw.circle(
-            atmosphere,
-            (255, 215, 0, 34),
-            (Config.WIDTH // 2, Config.HEIGHT - 125),
-            220,
-        )
-        for scan_y in range(0, Config.HEIGHT, self.grid_size * 2):
-            pygame.draw.line(
-                atmosphere,
-                (255, 255, 255, 8),
-                (0, scan_y),
-                (Config.WIDTH, scan_y),
-                1,
-            )
-        surf.blit(atmosphere, (0, 0))
+        surf.blit(_world_vignette(), (0, 0))
         return surf
 
     def _draw_static_decor(self, surf, map_type, theme) -> None:
@@ -620,22 +1116,26 @@ class BackgroundRenderer:
             )
         elif map_type in ("industrial", "depot"):
             for x in range(145, Config.WIDTH, 360):
-                pygame.draw.rect(surf, (26, 31, 36), (x, 150, 120, 34), border_radius=4)
-                pygame.draw.rect(
-                    surf,
-                    self._shift_color(accent, -20),
-                    (x, 150, 120, 34),
-                    2,
-                    border_radius=4,
-                )
+                plate = pygame.Rect(x, 150, 120, 34)
+                pygame.draw.rect(surf, (26, 31, 36), plate, border_radius=4)
+                # Warnstreifen nur innerhalb der Platte zeichnen.
+                surf.set_clip(plate.inflate(-4, -4))
                 for stripe in range(-40, 130, 22):
                     pygame.draw.line(
                         surf,
-                        (250, 200, 70),
+                        (220, 176, 60),
                         (x + stripe, 184),
                         (x + stripe + 32, 150),
-                        4,
+                        8,
                     )
+                surf.set_clip(None)
+                pygame.draw.rect(
+                    surf,
+                    self._shift_color(accent, -20),
+                    plate,
+                    2,
+                    border_radius=4,
+                )
             for y in range(270, Config.HEIGHT - 150, 260):
                 pygame.draw.line(
                     surf,
@@ -741,12 +1241,244 @@ class Entity(GameObject):
 # ============================================================================
 # GAME OBJECTS
 # ============================================================================
-class Wall(GameObject):
-    """Wand-Objekt mit vorge-renderter Textur für stabile Performance"""
+WALL_FACE_HEIGHT = 11
 
-    # Klassen-level Cache für Texturen (eine pro Typ)
-    _brick_texture = None
-    _steel_texture = None
+# Materialfarben (Ziegel, Stahl) je Karte.
+WALL_PALETTES = {
+    "classic": ((162, 80, 46), (150, 157, 170)),
+    "industrial": ((128, 112, 96), (118, 138, 152)),
+    "desert": ((198, 158, 98), (170, 160, 142)),
+    "arena": ((100, 72, 146), (124, 124, 164)),
+    "crossfire": ((156, 62, 60), (150, 140, 152)),
+    "islands": ((96, 128, 90), (128, 150, 146)),
+    "depot": ((58, 112, 132), (120, 140, 160)),
+    "citadel": ((152, 104, 88), (150, 140, 142)),
+    "mission_1": ((128, 142, 88), (140, 150, 152)),
+    "mission_2": ((192, 142, 82), (166, 156, 142)),
+    "mission_3": ((154, 72, 66), (146, 140, 152)),
+}
+
+
+def wall_palette(map_type):
+    return WALL_PALETTES.get(map_type, WALL_PALETTES["classic"])
+
+
+@lru_cache(maxsize=1)
+def _world_vignette():
+    """Weiche Randabdunklung fuer das Spielfeld (einmalig berechnet)."""
+    small_w, small_h = 80, 60
+    small = pygame.Surface((small_w, small_h), pygame.SRCALPHA)
+    for y in range(small_h):
+        for x in range(small_w):
+            dx = (x + 0.5) / small_w * 2 - 1
+            dy = (y + 0.5) / small_h * 2 - 1
+            distance = min(1.0, math.hypot(dx * 0.85, dy))
+            alpha = int(150 * max(0.0, distance - 0.5) / 0.5)
+            small.set_at((x, y), (0, 0, 6, alpha))
+    return pygame.transform.smoothscale(small, (Config.WIDTH, Config.HEIGHT))
+
+
+BRICK_ROWS = (0, 12, 25, 37, 50)
+
+
+@lru_cache(maxsize=64)
+def _brick_texture(color, variant, front=False):
+    """Ziegeloberseite (50x50) oder dunklere Frontflaeche, nahtlos kachelbar."""
+    size = Config.GRID_SIZE
+    height = WALL_FACE_HEIGHT if front else size
+    surface = pygame.Surface((size, height))
+    mortar = darken(color, 95 if not front else 110)
+    surface.fill(mortar)
+    rng = random.Random(variant * 977 + sum(color))
+    rows = ((0, height),) if front else tuple(pairwise(BRICK_ROWS))
+    for row_index, (top, bottom) in enumerate(rows):
+        offset = 0 if (row_index + variant) % 2 == 0 else size // 4
+        for left in range(-size // 2 + offset, size, size // 2):
+            rect = pygame.Rect(left + 1, top + 1, size // 2 - 2, bottom - top - 2)
+            clipped = rect.clip(surface.get_rect())
+            if clipped.width <= 0:
+                continue
+            shade = rng.randint(-16, 14)
+            base = lighten(color, shade) if shade > 0 else darken(color, -shade)
+            if front:
+                base = darken(base, 48)
+            pygame.draw.rect(surface, base, clipped)
+            pygame.draw.line(
+                surface,
+                lighten(base, 34),
+                (clipped.left, clipped.top),
+                (clipped.right - 1, clipped.top),
+            )
+            pygame.draw.line(
+                surface,
+                darken(base, 34),
+                (clipped.left, clipped.bottom - 1),
+                (clipped.right - 1, clipped.bottom - 1),
+            )
+            for _ in range(2):
+                surface.set_at(
+                    (
+                        rng.randrange(clipped.left, clipped.right),
+                        rng.randrange(clipped.top, clipped.bottom),
+                    ),
+                    darken(base, 22),
+                )
+    return surface
+
+
+@lru_cache(maxsize=16)
+def _steel_texture(color, front=False):
+    """Gebuerstete Stahlplatte mit Nieten bzw. geriffelte Frontflaeche."""
+    size = Config.GRID_SIZE
+    if front:
+        surface = pygame.Surface((size, WALL_FACE_HEIGHT))
+        surface.blit(
+            rounded_gradient(
+                size, WALL_FACE_HEIGHT, darken(color, 55), darken(color, 100)
+            ),
+            (0, 0),
+        )
+        for x in range(3, size, 6):
+            pygame.draw.line(
+                surface, darken(color, 115), (x, 1), (x, WALL_FACE_HEIGHT - 2)
+            )
+            pygame.draw.line(
+                surface, darken(color, 35), (x + 1, 1), (x + 1, WALL_FACE_HEIGHT - 2)
+            )
+        return surface
+
+    surface = pygame.Surface((size, size))
+    for y in range(size):
+        pygame.draw.line(
+            surface,
+            mix(lighten(color, 30), darken(color, 26), y / size),
+            (0, y),
+            (size, y),
+        )
+    rng = random.Random(sum(color))
+    for _ in range(26):
+        y = rng.randrange(size)
+        x = rng.randrange(size - 12)
+        pygame.draw.line(
+            surface,
+            lighten(color, rng.randint(8, 22)),
+            (x, y),
+            (x + rng.randint(6, 14), y),
+        )
+    # Diagonaler Glanzstreifen.
+    sheen = pygame.Surface((size, size), pygame.SRCALPHA)
+    pygame.draw.polygon(
+        sheen,
+        (255, 255, 255, 26),
+        [(8, size), (22, size), (size, 22), (size, 8)],
+    )
+    surface.blit(sheen, (0, 0))
+    inset = pygame.Rect(4, 4, size - 8, size - 8)
+    pygame.draw.rect(surface, darken(color, 40), inset, 1, border_radius=3)
+    pygame.draw.line(
+        surface,
+        lighten(color, 40),
+        (inset.left + 1, inset.bottom),
+        (inset.right, inset.bottom),
+    )
+    for rx, ry in ((8, 8), (size - 9, 8), (8, size - 9), (size - 9, size - 9)):
+        pygame.draw.circle(surface, darken(color, 60), (rx + 1, ry + 1), 3)
+        pygame.draw.circle(surface, lighten(color, 34), (rx, ry), 3)
+        surface.set_at((rx - 1, ry - 1), (255, 255, 255))
+    return surface
+
+
+@lru_cache(maxsize=4)
+def _wall_shadow_sprite():
+    size = Config.GRID_SIZE
+    sprite = pygame.Surface((size + 8, size + 8), pygame.SRCALPHA)
+    for step in range(4, 0, -1):
+        pygame.draw.rect(
+            sprite,
+            (0, 0, 0, 30 + (4 - step) * 18),
+            pygame.Rect(4 - step, 4 - step, size + step * 2, size + step * 2),
+            border_radius=step + 2,
+        )
+    return sprite
+
+
+def render_walls(target, walls, map_type):
+    """Zeichnet Waende mit Schattenwurf, Oberseite und Frontflaeche.
+
+    Kanten und Frontflaechen entstehen nur dort, wo keine Nachbarwand anliegt.
+    Dadurch verschmelzen Wandgruppen zu zusammenhaengenden Bloecken.
+    """
+    gs = Config.GRID_SIZE
+    brick_color, steel_color = wall_palette(map_type)
+    cells = {}
+    extra = []
+    for wall in walls:
+        if (
+            wall.rect.width == gs
+            and wall.rect.height == gs
+            and not (wall.rect.x % gs or wall.rect.y % gs)
+        ):
+            cells[(wall.rect.x // gs, wall.rect.y // gs)] = wall
+        else:
+            extra.append(wall)
+
+    shadow = _wall_shadow_sprite()
+    for (gx, gy), wall in cells.items():
+        if (gx, gy + 1) not in cells or (gx + 1, gy) not in cells:
+            target.blit(shadow, (wall.rect.x + 5, wall.rect.y + 8))
+
+    face = WALL_FACE_HEIGHT
+    for (gx, gy), wall in cells.items():
+        x, y = wall.rect.topleft
+        steel = wall.wall_type == WallType.STEEL
+        south_open = (gx, gy + 1) not in cells
+        top_height = gs - face if south_open else gs
+        if steel:
+            top = _steel_texture(steel_color)
+            color = steel_color
+        else:
+            variant = (gx * 7 + gy * 13) % 4
+            top = _brick_texture(brick_color, variant)
+            color = brick_color
+        target.blit(top, (x, y), (0, 0, gs, top_height))
+        if south_open:
+            front = (
+                _steel_texture(steel_color, front=True)
+                if steel
+                else _brick_texture(brick_color, (gx * 7 + gy * 13) % 4, front=True)
+            )
+            target.blit(front, (x, y + top_height))
+            pygame.draw.line(
+                target,
+                lighten(color, 55),
+                (x, y + top_height - 1),
+                (x + gs - 1, y + top_height - 1),
+            )
+            pygame.draw.line(
+                target, darken(color, 140), (x, y + gs - 1), (x + gs - 1, y + gs - 1)
+            )
+        if (gx, gy - 1) not in cells:
+            pygame.draw.line(target, lighten(color, 70), (x, y), (x + gs - 1, y), 2)
+        if (gx - 1, gy) not in cells:
+            pygame.draw.line(
+                target, lighten(color, 30), (x, y), (x, y + top_height - 1)
+            )
+            if south_open:
+                pygame.draw.line(
+                    target, darken(color, 90), (x, y + top_height), (x, y + gs - 1)
+                )
+        if (gx + 1, gy) not in cells:
+            pygame.draw.line(
+                target, darken(color, 110), (x + gs - 1, y), (x + gs - 1, y + gs - 1), 2
+            )
+
+    for wall in extra:
+        wall.draw(target)
+
+
+class Wall(GameObject):
+    """Wand-Objekt; das Aussehen entsteht gesammelt in :func:`render_walls`."""
+
     TEXTURE_SIZE = 50  # Muss mit Config.GRID_SIZE übereinstimmen
 
     def __init__(self, x, y, width, height, wall_type) -> None:
@@ -760,113 +1492,71 @@ class Wall(GameObject):
         self.wall_type = wall_type
         self.destructible = destructible
 
-        # Stelle sicher, dass Texturen initialisiert sind
-        if Wall._brick_texture is None:
-            Wall._init_textures()
-
-    @classmethod
-    def _init_textures(cls) -> None:
-        """Initialisiert vorge-renderete Texturen mit 3D-Effekten (einmalig)"""
-        size = cls.TEXTURE_SIZE
-
-        # Ziegel-Textur mit besserem Design
-        brick_tex = pygame.Surface((size, size), pygame.SRCALPHA)
-        brick_tex.fill((*Config.COLOR_BRICK, 255))
-
-        # Größere Ziegel mit Fugen
-        brick_color = (100, 55, 15)
-        brick_light = (180, 100, 50)
-        for i in range(0, size, 12):
-            pygame.draw.line(brick_tex, brick_color, (i, 0), (i, size), 1)
-        for j in range(0, size, 12):
-            offset = 6 if j % 24 == 0 else 0
-            pygame.draw.line(brick_tex, brick_color, (offset, j), (size, j), 1)
-
-        # 3D-Highlights für Ziegel
-        for j in range(0, size, 12):
-            offset = 6 if j % 24 == 0 else 0
-            pygame.draw.line(
-                brick_tex, brick_light, (offset + 1, j), (offset + 1, j + 11), 1
-            )
-            pygame.draw.line(brick_tex, brick_light, (offset, j + 1), (size, j + 1), 1)
-
-        # Subtiles Wärme-Overlay
-        overlay = pygame.Surface((size, size), pygame.SRCALPHA)
-        overlay.fill((200, 130, 60, 25))
-        brick_tex.blit(overlay, (0, 0))
-
-        cls._brick_texture = brick_tex
-
-        # Stahl-Textur mit Metallic-Effekt und Nieten
-        steel_tex = pygame.Surface((size, size), pygame.SRCALPHA)
-        steel_tex.fill((*Config.COLOR_STEEL, 255))
-
-        steel_color = (140, 140, 150)
-        for i in range(0, size, 12):
-            pygame.draw.line(steel_tex, steel_color, (i, 0), (i, size), 1)
-        for j in range(0, size, 12):
-            pygame.draw.line(steel_tex, steel_color, (0, j), (size, j), 1)
-
-        # Nieten an Kreuzungen
-        rivet_color = (170, 170, 180)
-        for i in range(0, size, 12):
-            for j in range(0, size, 12):
-                pygame.draw.circle(steel_tex, rivet_color, (i, j), 2)
-                pygame.draw.circle(steel_tex, (200, 200, 210), (i - 1, j - 1), 1)
-
-        # Diagonale Metallic-Highlights
-        for i in range(0, size, 20):
-            pygame.draw.line(
-                steel_tex, (200, 200, 210, 40), (i, 0), (min(i + 10, size), 10), 1
-            )
-            pygame.draw.line(
-                steel_tex, (200, 200, 210, 30), (0, i), (10, min(i + 10, size)), 1
-            )
-
-        cls._steel_texture = steel_tex
-
-    def draw(self, surface) -> None:
-        """Zeichnet Wand mit vorge-renderter Textur und 3D-Effekt"""
-        tex = (
-            Wall._brick_texture
-            if self.wall_type == WallType.BRICK
-            else Wall._steel_texture
-        )
-
-        if tex is None:
-            return
-
-        if (
-            self.rect.width != Wall.TEXTURE_SIZE
-            or self.rect.height != Wall.TEXTURE_SIZE
-        ):
-            scaled_tex = pygame.transform.scale(
-                tex, (self.rect.width, self.rect.height)
-            )
-            surface.blit(scaled_tex, self.rect.topleft)
+    def draw(self, surface, map_type="classic") -> None:
+        """Einzelne Wand ohne Nachbarschaftsinformation (Fallback)."""
+        brick_color, steel_color = wall_palette(map_type)
+        if self.wall_type == WallType.BRICK:
+            texture = _brick_texture(brick_color, 0)
         else:
-            surface.blit(tex, self.rect.topleft)
+            texture = _steel_texture(steel_color)
+        if self.rect.size != texture.get_size():
+            texture = pygame.transform.scale(texture, self.rect.size)
+        surface.blit(texture, self.rect.topleft)
+        pygame.draw.rect(surface, (30, 30, 36), self.rect, 1)
 
-        # 3D-Schatten (unten und rechts)
-        pygame.draw.rect(
-            surface,
-            (50, 50, 50),
-            (self.rect.x, self.rect.y + self.rect.height - 2, self.rect.width, 2),
-        )
-        pygame.draw.rect(
-            surface,
-            (50, 50, 50),
-            (self.rect.x + self.rect.width - 2, self.rect.y, 2, self.rect.height),
-        )
-        # 3D-Licht (oben und links)
-        pygame.draw.rect(
-            surface, (100, 100, 100), (self.rect.x, self.rect.y, self.rect.width, 2)
-        )
-        pygame.draw.rect(
-            surface, (100, 100, 100), (self.rect.x, self.rect.y, 2, self.rect.height)
-        )
 
-        pygame.draw.rect(surface, (55, 55, 65), self.rect, 1)
+# ============================================================================
+# DECALS: Kettenspuren, Brandflecken und Truemmer bleiben auf dem Boden
+# ============================================================================
+@lru_cache(maxsize=80)
+def _track_sprite(angle):
+    base = pygame.Surface((30, 30), pygame.SRCALPHA)
+    for side in (-1, 1):
+        for step in (-5, 1):
+            pygame.draw.rect(
+                base, (0, 0, 0, 52), pygame.Rect(15 + step, 15 + side * 12 - 2, 4, 5)
+            )
+    return pygame.transform.rotate(base, -angle)
+
+
+@lru_cache(maxsize=16)
+def _scorch_sprite(radius, variant):
+    rng = random.Random(radius * 31 + variant)
+    size = radius * 2 + 1
+    sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+    sprite.blit(_soft_blob(radius, (8, 6, 6), 150), (0, 0))
+    for _ in range(12):
+        angle = rng.uniform(0, math.tau)
+        length = rng.uniform(radius * 0.6, radius * 0.98)
+        pygame.draw.line(
+            sprite,
+            (10, 8, 8, 70),
+            (radius, radius),
+            (radius + math.cos(angle) * length, radius + math.sin(angle) * length),
+            2,
+        )
+    return sprite
+
+
+@lru_cache(maxsize=32)
+def _rubble_sprite(color, variant):
+    rng = random.Random(variant * 131 + sum(color))
+    sprite = pygame.Surface((56, 56), pygame.SRCALPHA)
+    sprite.blit(_soft_blob(26, (20, 16, 14), 90), (2, 2))
+    for _ in range(14):
+        cx, cy = rng.randint(10, 46), rng.randint(10, 46)
+        radius = rng.randint(2, 5)
+        points = [
+            (
+                cx + math.cos(a) * radius * rng.uniform(0.6, 1.2),
+                cy + math.sin(a) * radius * rng.uniform(0.6, 1.2),
+            )
+            for a in (0, 1.9, 3.6, 5.0)
+        ]
+        shade = darken(color, rng.randint(10, 60))
+        pygame.draw.polygon(sprite, (*shade, 235), points)
+        pygame.draw.line(sprite, (*lighten(shade, 40), 235), points[0], points[1])
+    return sprite
 
 
 class Bullet(GameObject):
@@ -905,21 +1595,64 @@ class Bullet(GameObject):
         return None
 
     def draw_with_trail(self, surface) -> None:
+        """Leuchtendes Projektil mit additiver, ausduennender Leuchtspur."""
         cx, cy = self.rect.center
-        trail_length = max(1, self.trail_length)
-        for index, (trail_x, trail_y) in enumerate(self.trail, start=1):
-            ratio = index / trail_length
-            alpha = max(16, (int(150 * ratio) // 16) * 16)
-            radius = max(1, int(2 * ratio))
-            sprite = cached_circle_sprite(radius, self.color, alpha)
-            surface.blit(sprite, (trail_x - radius - 1, trail_y - radius - 1))
+        trail = list(self.trail)
+        count = max(1, len(trail))
+        for index in range(len(trail) - 1, -1, -2):
+            ratio = (index + 1) / count
+            trail_x, trail_y = trail[index]
+            add_glow(surface, trail_x, trail_y, 3 + 5 * ratio, self.color, 0.55 * ratio)
+        add_glow(surface, cx, cy, 16, self.color, 0.8)
+        add_glow(surface, cx, cy, 7, (255, 255, 255), 0.55)
+        pygame.draw.circle(surface, lighten(self.color, 150), (cx, cy), 3)
 
-        outer = cached_circle_sprite(10, self.color, 64)
-        inner = cached_circle_sprite(6, self.color, 120)
-        surface.blit(outer, (cx - 11, cy - 11))
-        surface.blit(inner, (cx - 7, cy - 7))
-        pygame.draw.circle(surface, self.color, (cx, cy), 4)
-        pygame.draw.circle(surface, (255, 255, 255), (cx - 1, cy - 1), 2)
+
+@lru_cache(maxsize=8)
+def _powerup_badge(color, powerup_type):
+    """Muenzartiges Powerup-Abzeichen mit Verlauf und Vektor-Icon."""
+    size = 34
+    sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+    center = size // 2
+    for r in range(15, 0, -1):
+        blend = (1.0 - r / 15) ** 1.3
+        pygame.draw.circle(
+            sprite,
+            (*mix(darken(color, 70), lighten(color, 90), blend), 255),
+            (center, center - 1),
+            r,
+        )
+    pygame.draw.circle(sprite, (*darken(color, 120), 255), (center, center), 16, 2)
+    pygame.draw.circle(sprite, (*lighten(color, 110), 255), (center, center - 1), 14, 1)
+    icon = (18, 22, 32)
+    cx, cy = center, center
+    if powerup_type == Powerup.SHIELD:
+        points = [
+            (cx - 7, cy - 7),
+            (cx + 7, cy - 7),
+            (cx + 7, cy + 1),
+            (cx, cy + 8),
+            (cx - 7, cy + 1),
+        ]
+        pygame.draw.polygon(sprite, icon, points)
+        pygame.draw.line(sprite, color, (cx, cy - 4), (cx, cy + 4), 2)
+    elif powerup_type == Powerup.DOUBLE_SHOT:
+        for offset in (-4, 4):
+            pygame.draw.polygon(
+                sprite,
+                icon,
+                [
+                    (cx + offset - 3, cy + 7),
+                    (cx + offset - 3, cy - 3),
+                    (cx + offset, cy - 8),
+                    (cx + offset + 3, cy - 3),
+                    (cx + offset + 3, cy + 7),
+                ],
+            )
+    else:
+        pygame.draw.rect(sprite, icon, (cx - 3, cy - 8, 6, 16), border_radius=1)
+        pygame.draw.rect(sprite, icon, (cx - 8, cy - 3, 16, 6), border_radius=1)
+    return sprite
 
 
 class Powerup(GameObject):
@@ -948,52 +1681,25 @@ class Powerup(GameObject):
         self.pulse += 0.1
 
     def draw(self, surface) -> None:
-        """Zeichnet Powerup mit weichem Puls-Glow und gezeichnetem Vektor-Icon."""
-        cx, cy = int(self.rect.centerx), int(self.rect.centery)
-        pulse_val = math.sin(pygame.time.get_ticks() / 200)
-        pulse_size = 12 + int((pulse_val + 1) * 5)
-
-        # Pulsierender, quantisierter Cache-Glow statt neuer Surface pro Frame.
-        alpha = max(48, (int(60 + 60 * (pulse_val + 1) / 2) // 16) * 16)
-        glow = cached_circle_sprite(pulse_size, self.color, alpha)
-        surface.blit(glow, (cx - pulse_size - 1, cy - pulse_size - 1))
-        pygame.draw.circle(surface, (12, 14, 24), (cx + 2, cy + 2), 11)
-
-        # Muenz-Basis
-        pygame.draw.circle(surface, self.color, (cx, cy), 11)
-        pygame.draw.circle(surface, darken(self.color, 90), (cx, cy), 11, 2)
-
-        # Icon zeichnen statt Emoji-Font (rendert ueberall gleich)
-        icon_color = (20, 24, 34)
-        if self.powerup_type == Powerup.SHIELD:
-            pygame.draw.polygon(
-                surface,
-                icon_color,
-                [
-                    (cx - 5, cy - 5),
-                    (cx + 5, cy - 5),
-                    (cx + 5, cy + 1),
-                    (cx, cy + 6),
-                    (cx - 5, cy + 1),
-                ],
+        """Schwebendes Abzeichen mit Schatten, Lichtkegel und rotierendem Ring."""
+        cx, cy = self.rect.center
+        tick = pygame.time.get_ticks() / 1000
+        phase = tick * 3 + self.rect.x * 0.013
+        bob = math.sin(phase) * 3
+        pulse = 0.5 + 0.5 * math.sin(phase * 1.3)
+        blit_soft_blob(surface, cx + 2, cy + 11, 13 - int(bob), (0, 0, 0), 120)
+        y = cy - 4 + bob
+        add_glow(surface, cx, y, 34, self.color, 0.28 + 0.14 * pulse)
+        for index in range(6):
+            angle = tick * 1.8 + index * math.tau / 6
+            start = (cx + math.cos(angle) * 21, y + math.sin(angle) * 21)
+            end = (
+                cx + math.cos(angle + 0.55) * 21,
+                y + math.sin(angle + 0.55) * 21,
             )
-            pygame.draw.line(surface, self.color, (cx, cy - 3), (cx, cy + 3), 1)
-        elif self.powerup_type == Powerup.DOUBLE_SHOT:
-            pygame.draw.polygon(
-                surface,
-                icon_color,
-                [
-                    (cx + 3, cy - 7),
-                    (cx - 4, cy + 1),
-                    (cx - 1, cy + 1),
-                    (cx - 3, cy + 7),
-                    (cx + 4, cy - 1),
-                    (cx + 1, cy - 1),
-                ],
-            )
-        else:  # REPAIR: Kreuz
-            pygame.draw.rect(surface, icon_color, (cx - 2, cy - 6, 4, 12))
-            pygame.draw.rect(surface, icon_color, (cx - 6, cy - 2, 12, 4))
+            pygame.draw.line(surface, lighten(self.color, 60), start, end, 2)
+        badge = _powerup_badge(tuple(self.color), self.powerup_type)
+        surface.blit(badge, badge.get_rect(center=(cx, int(y))))
 
 
 class Eagle(GameObject):
@@ -1036,98 +1742,55 @@ class Eagle(GameObject):
         self.health = min(self.max_health, self.health + amount)
 
     def draw_adler(self, surface) -> None:
-        """Zeichnet den Adler mit atmosphärischem Glow und animiertem Schutzring"""
+        """Kommandoposten: Plattform, goldenes Adler-Emblem und Schutzkuppel."""
         tick = pygame.time.get_ticks() / 1000
+        cx, cy = self.rect.center
+        pad = _eagle_pad()
+        surface.blit(pad, pad.get_rect(center=(cx, cy + 3)))
 
         if self.state == EagleState.HIT:
-            # Zerstörter Adler mit Rauch-X
-            pygame.draw.rect(surface, (80, 80, 80), self.rect)
-            pygame.draw.line(
-                surface,
-                (255, 50, 50),
-                (self.rect.left, self.rect.top),
-                (self.rect.right, self.rect.bottom),
-                2,
-            )
-            pygame.draw.line(
-                surface,
-                (255, 50, 50),
-                (self.rect.right, self.rect.top),
-                (self.rect.left, self.rect.bottom),
-                2,
-            )
+            emblem = _eagle_emblem((96, 90, 80))
+            surface.blit(emblem, emblem.get_rect(center=(cx, cy)))
+            flicker = 0.5 + 0.5 * math.sin(tick * 17) * math.sin(tick * 5.3)
+            add_glow(surface, cx - 6, cy - 4, 26, (255, 110, 30), 0.25 + 0.2 * flicker)
+            blit_soft_blob(surface, cx + 4, cy - 12, 22, (30, 30, 34), 150)
             return
 
-        cx, cy = self.rect.centerx, self.rect.centery
-        base_color = (
-            Config.COLOR_EAGLE
-            if self.health > self.max_health * 0.4
-            else (255, 120, 70)
-        )
+        ratio = self.health / max(1, self.max_health)
+        critical = ratio <= 0.4
+        base_color = Config.COLOR_EAGLE if not critical else (255, 120, 70)
+        pulse = 0.5 + 0.5 * math.sin(tick * (5 if critical else 2))
+        add_glow(surface, cx, cy, 58, base_color, 0.18 + 0.12 * pulse)
 
-        # Atmosphaerischer Glow aus quantisiertem Cache.
-        glow_alpha = max(8, (int(20 + 15 * math.sin(tick * 2)) // 8) * 8)
-        glow = cached_circle_sprite(30, (255, 215, 0), glow_alpha)
-        surface.blit(glow, (cx - 31, cy - 31))
+        emblem = _eagle_emblem(base_color)
+        surface.blit(emblem, emblem.get_rect(center=(cx, cy)))
 
-        wing_size = 14
-
-        # Flügel (dunkler Umriss)
-        pygame.draw.polygon(
-            surface,
-            (180, 150, 0),
-            [
-                (cx, cy),
-                (cx - wing_size, cy - wing_size),
-                (cx - wing_size * 2, cy),
-                (cx - wing_size, cy + wing_size),
-                (cx, cy + wing_size * 2),
-                (cx + wing_size, cy + wing_size),
-                (cx + wing_size * 2, cy),
-                (cx + wing_size, cy - wing_size),
-            ],
-        )
-        # Flügel (heller)
-        pygame.draw.polygon(
-            surface,
-            base_color,
-            [
-                (cx, cy),
-                (cx - wing_size + 2, cy - wing_size + 2),
-                (cx - wing_size * 2 + 2, cy),
-                (cx - wing_size + 2, cy + wing_size - 2),
-                (cx, cy + wing_size * 2 - 2),
-                (cx + wing_size - 2, cy + wing_size - 2),
-                (cx + wing_size * 2 - 2, cy),
-                (cx + wing_size - 2, cy - wing_size + 2),
-            ],
-        )
-
-        # Körper mit Glanzpunkt
-        pygame.draw.circle(surface, (200, 180, 0), (cx, cy), 8)
-        pygame.draw.circle(surface, base_color, (cx, cy), 7)
-        pygame.draw.circle(surface, (255, 255, 200), (cx - 2, cy - 2), 3)
-
-        # Animierte Schutzringe, ohne pro Frame neue Surfaces anzulegen.
-        pulse = int(3 * math.sin(tick * 3))
-        ring_alpha = max(48, (int(100 + 50 * math.sin(tick * 2)) // 16) * 16)
-        pulse2 = int(2 * math.sin(tick * 1.5 + 1))
-        ring_a = cached_ring_sprite(14 + pulse, (255, 255, 200), ring_alpha, 2)
-        ring_b = cached_ring_sprite(18 + pulse2, (255, 215, 0), 64, 1)
-        surface.blit(
-            ring_a, (cx - ring_a.get_width() // 2, cy - ring_a.get_height() // 2)
+        # Schutzkuppel: Staerke zeigt den Zustand der Basis.
+        dome_radius = 36 + int(2 * math.sin(tick * 2.4))
+        ring = _additive_ring(
+            dome_radius, base_color, _quantize(0.35 + 0.45 * ratio, 8)
         )
         surface.blit(
-            ring_b, (cx - ring_b.get_width() // 2, cy - ring_b.get_height() // 2)
+            ring,
+            ring.get_rect(center=(cx, cy)),
+            special_flags=pygame.BLEND_RGB_ADD,
         )
+        for index in range(self.max_health):
+            angle = -math.pi / 2 + (index - (self.max_health - 1) / 2) * 0.32
+            px = cx + math.cos(angle) * 46
+            py = cy + math.sin(angle) * 46 + 4
+            filled = index < self.health
+            color = base_color if filled else (60, 56, 50)
+            points = [(px, py - 4), (px + 4, py), (px, py + 4), (px - 4, py)]
+            pygame.draw.polygon(surface, color, points)
+            if filled:
+                add_glow(surface, px, py, 8, base_color, 0.4)
 
         if self.hit_flash_frames > 0:
             flash_ratio = self.hit_flash_frames / max(
                 1, Config.EAGLE_HIT_INVULNERABILITY_FRAMES
             )
-            flash_alpha = max(16, (int(95 * flash_ratio) // 16) * 16)
-            flash = cached_ring_sprite(32, (255, 70, 60), flash_alpha, 3)
-            surface.blit(flash, (cx - 34, cy - 34))
+            add_glow(surface, cx, cy, 64, (255, 60, 40), 0.6 * flash_ratio)
 
 
 class Particle(GameObject):
@@ -1144,6 +1807,8 @@ class Particle(GameObject):
         self.max_life = life
         self.size = float(size)
         self.particle_type = particle_type
+        self.angle = (x * 13.7 + y * 7.3) % math.tau
+        self.spin = ((x + y) % 7 - 3) * 0.05
 
     def update(self) -> None:
         self.position.x += self.vx
@@ -1152,15 +1817,21 @@ class Particle(GameObject):
         self.life -= 1
 
         if self.particle_type == "fire":
-            self.vy -= 0.1
-            self.vx *= 0.98
+            self.vy -= 0.06
+            self.vx *= 0.94
+            self.vy *= 0.94
         elif self.particle_type == "smoke":
-            self.vy -= 0.05
-            self.vx *= 0.99
-            self.size = max(1, self.size + 0.05)
+            self.vy -= 0.04
+            self.vx *= 0.97
+            self.vy *= 0.97
+            self.size = max(1, self.size + 0.12)
         elif self.particle_type == "spark":
-            self.vy += 0.15
-            self.vx *= 0.99
+            self.vx *= 0.92
+            self.vy *= 0.92
+        elif self.particle_type == "debris":
+            self.vx *= 0.9
+            self.vy *= 0.9
+            self.angle += self.spin
         else:
             self.vx *= 0.97
             self.vy *= 0.97
@@ -1176,37 +1847,252 @@ class Particle(GameObject):
     def draw(self, surface) -> None:
         life_ratio = max(0.0, min(1.0, self.life / max(1, self.max_life)))
         bucket = round(life_ratio * 8) / 8
-        alpha = max(16, int(255 * bucket))
         center_x, center_y = self.rect.center
 
         if self.particle_type == "fire":
-            radius = max(1, int(self.size * (0.5 + bucket * 1.5)))
-            glow = cached_circle_sprite(
-                radius * 2, (255, int(200 * bucket), 0), max(16, int(80 * bucket))
-            )
-            core = cached_circle_sprite(
-                radius, (255, int(150 + 105 * bucket), int(50 * bucket)), alpha
-            )
-            surface.blit(glow, (center_x - radius * 2 - 1, center_y - radius * 2 - 1))
-            surface.blit(core, (center_x - radius - 1, center_y - radius - 1))
+            radius = self.size * (1.2 + 2.2 * bucket)
+            color = mix((255, 70, 20), (255, 236, 160), bucket)
+            add_glow(surface, center_x, center_y, radius * 2.4, color, 0.9 * bucket)
         elif self.particle_type == "smoke":
-            radius = max(1, int(self.size * (1 + (1 - bucket) * 2)))
-            smoke = cached_circle_sprite(radius, (60, 60, 60), max(8, int(64 * bucket)))
-            surface.blit(smoke, (center_x - radius - 1, center_y - radius - 1))
+            radius = self.size * (1.6 + (1 - bucket) * 2.2)
+            shade = int(40 + 26 * bucket)
+            blit_soft_blob(
+                surface,
+                center_x,
+                center_y,
+                radius,
+                (shade, shade, shade + 4),
+                150 * min(1.0, bucket * 1.6),
+            )
         elif self.particle_type == "spark":
-            radius = max(1, int(self.size * bucket))
-            glow = cached_circle_sprite(
-                radius + 2, (255, 255, 200), max(8, int(48 * bucket))
-            )
-            core = cached_circle_sprite(
-                radius, (255, 255, int(200 + 55 * bucket)), alpha
-            )
-            surface.blit(glow, (center_x - radius - 3, center_y - radius - 3))
-            surface.blit(core, (center_x - radius - 1, center_y - radius - 1))
+            tail = (center_x - self.vx * 2.5, center_y - self.vy * 2.5)
+            color = mix((255, 150, 60), (255, 250, 220), bucket)
+            pygame.draw.line(surface, color, tail, (center_x, center_y), 2)
+            add_glow(surface, center_x, center_y, 7, color, 0.6 * bucket)
+        elif self.particle_type == "debris":
+            radius = self.size
+            points = [
+                (
+                    center_x + math.cos(self.angle + offset) * radius * stretch,
+                    center_y + math.sin(self.angle + offset) * radius * stretch,
+                )
+                for offset, stretch in ((0.0, 1.0), (2.1, 0.8), (3.8, 1.1))
+            ]
+            pygame.draw.polygon(surface, self.color, points)
+            pygame.draw.line(surface, lighten(self.color, 50), points[0], points[1])
         else:
             radius = max(1, int(self.size * bucket))
-            dot = cached_circle_sprite(radius, self.color, alpha)
+            dot = cached_circle_sprite(radius, self.color, max(16, int(255 * bucket)))
             surface.blit(dot, (center_x - radius - 1, center_y - radius - 1))
+
+
+@lru_cache(maxsize=160)
+def _additive_ring(radius, color, intensity):
+    """Weicher additiver Ring fuer Druckwellen und Schutzkuppeln."""
+    radius = max(4, int(radius))
+    sprite = pygame.Surface((radius * 2 + 12, radius * 2 + 12))
+    sprite.fill((0, 0, 0))
+    center = (radius + 6, radius + 6)
+    for width, factor in ((9, 0.18), (5, 0.4), (3, 0.7), (1, 1.0)):
+        pygame.draw.circle(
+            sprite, scale_color(color, intensity * factor), center, radius, width
+        )
+    return sprite
+
+
+class Effect:
+    """Kurzlebiger additiver Lichteffekt (Blitz, Druckwelle, Muendungsfeuer)."""
+
+    __slots__ = ("angle", "color", "kind", "life", "max_life", "radius", "x", "y")
+
+    def __init__(self, kind, x, y, radius, color, life, angle=0.0) -> None:
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.radius = radius
+        self.color = color
+        self.life = life
+        self.max_life = life
+        self.angle = angle
+
+    def update(self) -> None:
+        self.life -= 1
+
+    def draw(self, surface) -> None:
+        ratio = max(0.0, self.life / max(1, self.max_life))
+        if self.kind == "ring":
+            progress = 1.0 - ratio
+            radius = int(8 + self.radius * (1 - (1 - progress) ** 2))
+            radius -= radius % 3
+            ring = _additive_ring(radius, self.color, _quantize(ratio, 8))
+            surface.blit(
+                ring,
+                ring.get_rect(center=(int(self.x), int(self.y))),
+                special_flags=pygame.BLEND_RGB_ADD,
+            )
+        elif self.kind == "muzzle":
+            cos_a = math.cos(math.radians(self.angle))
+            sin_a = math.sin(math.radians(self.angle))
+            add_glow(surface, self.x, self.y, 8 + 18 * ratio, self.color, ratio)
+            if ratio > 0.4:
+                length = 10 + 12 * ratio
+                tip = (self.x + cos_a * length, self.y + sin_a * length)
+                side = (-sin_a * 5 * ratio, cos_a * 5 * ratio)
+                pygame.draw.polygon(
+                    surface,
+                    (255, 244, 200),
+                    [
+                        (self.x + side[0], self.y + side[1]),
+                        tip,
+                        (self.x - side[0], self.y - side[1]),
+                    ],
+                )
+        else:
+            add_glow(
+                surface,
+                self.x,
+                self.y,
+                self.radius * (0.55 + 0.45 * ratio),
+                self.color,
+                ratio,
+            )
+
+
+class FloatingText:
+    """Aufsteigende Weltanzeige, z. B. Punkte oder Powerup-Namen."""
+
+    __slots__ = ("age", "frames", "surface", "x", "y")
+
+    def __init__(self, surface, x, y, frames=55) -> None:
+        self.surface = surface
+        self.x = x
+        self.y = float(y)
+        self.frames = frames
+        self.age = 0
+
+    def update(self) -> None:
+        self.age += 1
+        self.y -= 0.8 * (1 - self.age / self.frames) + 0.15
+
+    def draw(self, surface) -> None:
+        remaining = 1 - self.age / self.frames
+        self.surface.set_alpha(int(255 * min(1.0, remaining * 2.5)))
+        surface.blit(
+            self.surface, self.surface.get_rect(center=(int(self.x), int(self.y)))
+        )
+
+
+@lru_cache(maxsize=1)
+def _eagle_pad():
+    """Achteckige Betonplattform mit Warnring fuer die Adlerbasis."""
+    size = 96
+    sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+    c = size // 2
+
+    def octagon(radius):
+        return [
+            (
+                c + math.cos(math.pi / 8 + index * math.pi / 4) * radius,
+                c + math.sin(math.pi / 8 + index * math.pi / 4) * radius,
+            )
+            for index in range(8)
+        ]
+
+    pygame.draw.polygon(sprite, (0, 0, 0, 90), [(x + 3, y + 5) for x, y in octagon(46)])
+    pygame.draw.polygon(sprite, (70, 72, 80, 255), octagon(46))
+    pygame.draw.polygon(sprite, (26, 26, 30, 255), octagon(46), 2)
+    # Gelb-schwarzer Warnring.
+    ring = pygame.Surface((size, size), pygame.SRCALPHA)
+    pygame.draw.polygon(ring, (236, 190, 40, 255), octagon(40))
+    for index in range(16):
+        angle = index * math.tau / 16
+        pygame.draw.line(
+            ring,
+            (30, 28, 26, 255),
+            (c + math.cos(angle) * 30, c + math.sin(angle) * 30),
+            (c + math.cos(angle + 0.25) * 44, c + math.sin(angle + 0.25) * 44),
+            5,
+        )
+    pygame.draw.polygon(ring, (0, 0, 0, 0), octagon(31))
+    sprite.blit(ring, (0, 0))
+    pygame.draw.polygon(sprite, (96, 98, 108, 255), octagon(31))
+    pygame.draw.polygon(sprite, (120, 122, 132, 255), octagon(31), 2)
+    pygame.draw.polygon(sprite, (40, 40, 46, 255), octagon(40), 1)
+    for index in range(8):
+        angle = math.pi / 8 + index * math.pi / 4
+        pygame.draw.circle(
+            sprite,
+            (150, 152, 160, 255),
+            (int(c + math.cos(angle) * 43), int(c + math.sin(angle) * 43)),
+            2,
+        )
+    return sprite
+
+
+@lru_cache(maxsize=4)
+def _eagle_emblem(color):
+    """Stilisierter Adler mit Schwingen und Federzeichnung."""
+    size = 60
+    sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+    c = size // 2
+    dark = darken(color, 110)
+    light = lighten(color, 90)
+    for side in (-1, 1):
+        wing = [
+            (c + side * 4, c - 2),
+            (c + side * 26, c - 14),
+            (c + side * 25, c - 6),
+            (c + side * 20, c - 4),
+            (c + side * 23, c + 2),
+            (c + side * 16, c + 3),
+            (c + side * 18, c + 9),
+            (c + side * 5, c + 7),
+        ]
+        pygame.draw.polygon(sprite, color, wing)
+        pygame.draw.polygon(sprite, dark, wing, 2)
+        for feather in range(3):
+            fx = c + side * (10 + feather * 5)
+            pygame.draw.line(
+                sprite, light, (fx, c - 6 + feather), (fx + side * 3, c + 4), 1
+            )
+    body = pygame.Rect(0, 0, 12, 24)
+    body.center = (c, c + 2)
+    pygame.draw.ellipse(sprite, color, body)
+    pygame.draw.ellipse(sprite, dark, body, 2)
+    pygame.draw.circle(sprite, light, (c, c - 10), 6)
+    pygame.draw.circle(sprite, dark, (c, c - 10), 6, 2)
+    pygame.draw.polygon(
+        sprite, (255, 170, 40), [(c + 3, c - 11), (c + 9, c - 9), (c + 3, c - 7)]
+    )
+    pygame.draw.circle(sprite, (20, 20, 20), (c + 1, c - 11), 1)
+    pygame.draw.polygon(sprite, dark, [(c - 5, c + 13), (c, c + 20), (c + 5, c + 13)])
+    return sprite
+
+
+@lru_cache(maxsize=96)
+def _cached_gradient(width, height, top, bottom, radius=0, alpha=255):
+    """Gecachter Verlauf fuer Buttons, Panels und Titel."""
+    return rounded_gradient(width, height, top, bottom, radius, alpha)
+
+
+@lru_cache(maxsize=4)
+def _eagle_icon(color):
+    return pygame.transform.smoothscale(_eagle_emblem(color), (40, 40))
+
+
+@lru_cache(maxsize=1)
+def _danger_vignette():
+    """Roter Randschleier fuer kritische Panzerung."""
+    small_w, small_h = 80, 60
+    small = pygame.Surface((small_w, small_h), pygame.SRCALPHA)
+    for y in range(small_h):
+        for x in range(small_w):
+            edge = min(
+                x + 0.5, small_w - x - 0.5, (y + 0.5) * 1.33, (small_h - y - 0.5) * 1.33
+            )
+            alpha = int(200 * max(0.0, 1 - edge / 9) ** 1.6)
+            small.set_at((x, y), (255, 30, 40, alpha))
+    return pygame.transform.smoothscale(small, (Config.WIDTH, Config.HEIGHT))
 
 
 # ============================================================================
@@ -1308,8 +2194,23 @@ class SoundManager:
         return self._music_volume * self._music_duck_factor
 
     def _get_sfx_volume(self, base_volume: float = 0.3) -> float:
-        """Ermittelt effektive SFX-Lautstärke mit Basis-Lautstärke"""
-        return min(1.0, base_volume * self._sfx_volume * 2.2)
+        """Syntheselautstaerke eines Effekts - bewusst ohne Nutzerlautstaerke.
+
+        Die Nutzereinstellung wirkt erst beim Abspielen ueber die Kanal-
+        lautstaerke. So bleibt der Sound-Cache bei jeder Reglerbewegung gueltig
+        und es muss nichts im Hauptthread neu synthetisiert werden.
+        """
+        return min(1.0, base_volume * 2.2)
+
+    def _play(self, sound, music: bool = False):
+        """Spielt einen gecachten Sound mit aktueller Nutzerlautstaerke ab."""
+        gain = self._effective_music_volume() if music else self._sfx_volume
+        if gain <= 0.001:
+            return None
+        channel = sound.play()
+        if channel is not None:
+            channel.set_volume(min(1.0, gain))
+        return channel
 
     def _make_key(self, *args) -> str:
         """Erstellt einen Cache-Schlüssel aus Argumenten"""
@@ -1601,8 +2502,8 @@ class SoundManager:
             # Klassischer Schuss: Knall + kurzer Ton
             s1 = self._synthesize_wave("square_soft", 180, 80, vol * 0.5, fade_out=0.05)
             s2 = self._synthesize_noise(40, vol * 0.4, lowpass=1500, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 1:
             # Tiefer Schuss: Bass-Druck + Knacken
@@ -1612,8 +2513,8 @@ class SoundManager:
             s2 = self._synthesize_noise(
                 50, vol * 0.35, lowpass=2000, noise_type="white"
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 2:
             # Schneller Schuss: hochfrequent, kurz
@@ -1621,8 +2522,8 @@ class SoundManager:
                 "sawtooth", 400, 45, vol * 0.35, harmonics=[(3, 0.2)]
             )
             s2 = self._synthesize_noise(30, vol * 0.3, lowpass=3000, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 3:
             # Gedämpfter Schuss: weich, tief
@@ -1630,8 +2531,8 @@ class SoundManager:
                 "triangle", 150, 90, vol * 0.4, harmonics=[(1.5, 0.2)]
             )
             s2 = self._synthesize_noise(60, vol * 0.3, lowpass=800, noise_type="pink")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 4:
             # Scharfer Schuss: hochfrequenter Knall
@@ -1639,8 +2540,8 @@ class SoundManager:
                 "square_soft", 250, 60, vol * 0.45, harmonics=[(2, 0.25), (4, 0.1)]
             )
             s2 = self._synthesize_noise(35, vol * 0.4, lowpass=2500, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 5:
             # Schwerer Schuss: viel Bass
@@ -1650,8 +2551,8 @@ class SoundManager:
             s2 = self._synthesize_noise(
                 70, vol * 0.35, lowpass=1200, noise_type="brown"
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 6:
             # Präzisionsschuss: klar, hoch
@@ -1659,8 +2560,8 @@ class SoundManager:
             s2 = self._synthesize_noise(
                 40, vol * 0.35, lowpass=2000, noise_type="white"
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         else:
             # Standard-Mix
@@ -1671,9 +2572,9 @@ class SoundManager:
                 55, vol * 0.35, lowpass=1800, noise_type="white"
             )
             s3 = self._synthesize_wave("triangle", 80, 80, vol * 0.25)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         self._duck_music(0.08)
 
@@ -1691,15 +2592,15 @@ class SoundManager:
                 150, vol * 0.4, lowpass=600, highpass=100, noise_type="pink"
             )
             s2 = self._synthesize_wave("triangle", 120, 80, vol * 0.2)
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 1:
             # Knackiges Brechen
             s1 = self._synthesize_noise(80, vol * 0.5, lowpass=1500, noise_type="white")
             s2 = self._synthesize_wave("square_soft", 200, 60, vol * 0.25)
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 2:
             # Mehrfaches Zerbröckeln
@@ -1707,8 +2608,8 @@ class SoundManager:
             s2 = self._synthesize_wave(
                 "triangle", 150, 100, vol * 0.2, harmonics=[(2, 0.2)]
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 3:
             # Hartes Aufprallen
@@ -1716,8 +2617,8 @@ class SoundManager:
                 "triangle", 250, 70, vol * 0.35, harmonics=[(3, 0.15)]
             )
             s2 = self._synthesize_noise(90, vol * 0.35, lowpass=1000, noise_type="pink")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 4:
             # Langsames Verfallen
@@ -1725,20 +2626,20 @@ class SoundManager:
                 200, vol * 0.35, lowpass=500, highpass=80, noise_type="brown"
             )
             s2 = self._synthesize_wave("sine", 100, 120, vol * 0.2)
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 5:
             # Kurz und knackig
             s1 = self._synthesize_noise(60, vol * 0.5, lowpass=2000, noise_type="white")
-            s1.play()
+            self._play(s1)
 
         elif var == 6:
             # Staubwolke
             s1 = self._synthesize_noise(180, vol * 0.3, lowpass=400, noise_type="pink")
             s2 = self._synthesize_wave("triangle", 80, 90, vol * 0.2)
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         else:
             # Mix aus allem
@@ -1747,9 +2648,9 @@ class SoundManager:
             s3 = self._synthesize_noise(
                 50, vol * 0.25, lowpass=1500, noise_type="white"
             )
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
     def play_steel_destroy(self) -> None:
         """Zerstörung einer Stahlwand - metallisches Klirren"""
@@ -1766,9 +2667,9 @@ class SoundManager:
             s3 = self._synthesize_noise(
                 100, vol * 0.25, lowpass=2000, noise_type="white"
             )
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 1:
             # Tiefes metallisches Surren
@@ -1778,15 +2679,15 @@ class SoundManager:
             s2 = self._synthesize_noise(
                 120, vol * 0.25, lowpass=800, noise_type="white"
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 2:
             # Kurzes metallisches Klicken
             s1 = self._synthesize_wave("square_soft", 600, 40, vol * 0.4)
             s2 = self._synthesize_noise(30, vol * 0.3, lowpass=3000, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 3:
             # Metallischer Einschlag
@@ -1794,24 +2695,24 @@ class SoundManager:
                 "triangle", 200, 120, vol * 0.35, harmonics=[(2.5, 0.2)]
             )
             s2 = self._synthesize_noise(80, vol * 0.3, lowpass=1200, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 4:
             # Mehrere metallische Resonanzen
             s1 = self._synthesize_wave("sine", 500, 250, vol * 0.25, vibrato=10)
             s2 = self._synthesize_wave("sine", 750, 200, vol * 0.2, vibrato=12)
             s3 = self._synthesize_wave("sine", 1000, 180, vol * 0.15, vibrato=8)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 5:
             # Gedämpftes Metall
             s1 = self._synthesize_wave("triangle", 180, 150, vol * 0.3)
             s2 = self._synthesize_noise(100, vol * 0.25, lowpass=600, noise_type="pink")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 6:
             # Scharfes Klirren
@@ -1819,8 +2720,8 @@ class SoundManager:
                 "square_soft", 400, 80, vol * 0.35, harmonics=[(3, 0.2)]
             )
             s2 = self._synthesize_noise(60, vol * 0.3, lowpass=2500, noise_type="white")
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         else:
             # Komplexer Metall-Sound
@@ -1831,9 +2732,9 @@ class SoundManager:
                 110, vol * 0.25, lowpass=1000, noise_type="white"
             )
             s3 = self._synthesize_wave("sine", 660, 140, vol * 0.2, vibrato=10)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
     def play_tank_explosion(self) -> None:
         """Tiefe Panzer-Explosion mit mehreren Schichten"""
@@ -1852,18 +2753,18 @@ class SoundManager:
                 300, vol * 0.4, lowpass=150, highpass=30, noise_type="brown"
             )
             s3 = self._synthesize_wave("sine", 60, 200, vol * 0.3)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 1:
             # Mehrfach-Explosion
             s1 = self._synthesize_noise(150, vol * 0.4, lowpass=200, noise_type="brown")
             s2 = self._synthesize_wave("triangle", 40, 250, vol * 0.35)
             s3 = self._synthesize_wave("sine", 55, 180, vol * 0.25)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 2:
             # Wuchtige Explosion
@@ -1874,16 +2775,16 @@ class SoundManager:
                 "triangle", 30, 300, vol * 0.4, harmonics=[(3, 0.15)]
             )
             s3 = self._synthesize_wave("sine", 45, 250, vol * 0.25)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 3:
             # Kurze, scharfe Explosion
             s1 = self._synthesize_noise(120, vol * 0.45, lowpass=300, noise_type="pink")
             s2 = self._synthesize_wave("triangle", 50, 150, vol * 0.35)
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 4:
             # Tiefe, bedrohliche Explosion
@@ -1894,18 +2795,18 @@ class SoundManager:
                 350, vol * 0.35, lowpass=100, noise_type="brown"
             )
             s3 = self._synthesize_wave("sine", 40, 300, vol * 0.3)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 5:
             # Feuerwerk-Explosion
             s1 = self._synthesize_noise(200, vol * 0.4, lowpass=250, noise_type="white")
             s2 = self._synthesize_wave("triangle", 45, 200, vol * 0.3)
             s3 = self._synthesize_wave("sine", 70, 150, vol * 0.2)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 6:
             # Zerfetzende Explosion
@@ -1915,17 +2816,17 @@ class SoundManager:
             s2 = self._synthesize_wave(
                 "triangle", 38, 280, vol * 0.35, harmonics=[(2.5, 0.2)]
             )
-            s1.play()
-            s2.play()
+            self._play(s1)
+            self._play(s2)
 
         elif var == 7:
             # Knallhart
             s1 = self._synthesize_noise(100, vol * 0.5, lowpass=400, noise_type="white")
             s2 = self._synthesize_wave("triangle", 55, 180, vol * 0.3)
             s3 = self._synthesize_wave("sine", 80, 120, vol * 0.2)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         elif var == 8:
             # Langsame, imposante Explosion
@@ -1934,9 +2835,9 @@ class SoundManager:
                 "triangle", 28, 350, vol * 0.4, harmonics=[(2, 0.2)]
             )
             s3 = self._synthesize_wave("sine", 35, 300, vol * 0.25)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         else:
             # Standard-Explosion (Mix)
@@ -1947,9 +2848,9 @@ class SoundManager:
                 "triangle", 38, 250, vol * 0.35, harmonics=[(2, 0.2)]
             )
             s3 = self._synthesize_wave("sine", 50, 200, vol * 0.25)
-            s1.play()
-            s2.play()
-            s3.play()
+            self._play(s1)
+            self._play(s2)
+            self._play(s3)
 
         self._duck_music(0.06)
 
@@ -1961,12 +2862,12 @@ class SoundManager:
         wind = self._synthesize_noise(
             2000, vol * 0.5, lowpass=200, noise_type="brown", highpass=30
         )
-        wind.play()
+        self._play(wind)
         if self._rng.random() < 0.3:
             distant = self._synthesize_noise(
                 500, vol * 0.3, lowpass=80, noise_type="brown"
             )
-            distant.play()
+            self._play(distant)
 
     def play_impact_heavy(self) -> None:
         """Schwerer Einschlag (Player-Treffer)"""
@@ -1976,9 +2877,9 @@ class SoundManager:
         s1 = self._synthesize_wave("triangle", 80, 100, vol * 0.4, harmonics=[(2, 0.3)])
         s2 = self._synthesize_noise(80, vol * 0.35, lowpass=800, noise_type="white")
         s3 = self._synthesize_wave("square_soft", 150, 60, vol * 0.2)
-        s1.play()
-        s2.play()
-        s3.play()
+        self._play(s1)
+        self._play(s2)
+        self._play(s3)
 
     def play_impact_light(self) -> None:
         """Leichter Einschlag (Bullet auf Panzer)"""
@@ -1987,8 +2888,8 @@ class SoundManager:
         vol = self._get_sfx_volume(0.2)
         s1 = self._synthesize_wave("triangle", 200, 40, vol * 0.3, harmonics=[(3, 0.2)])
         s2 = self._synthesize_noise(30, vol * 0.25, lowpass=1500, noise_type="white")
-        s1.play()
-        s2.play()
+        self._play(s1)
+        self._play(s2)
 
     def play_bullet_hit(self) -> None:
         """Kleiner Einschlag-Sound"""
@@ -1997,8 +2898,8 @@ class SoundManager:
         vol = self._get_sfx_volume(0.15)
         s1 = self._synthesize_wave("triangle", 300, 30, vol * 0.3, harmonics=[(2, 0.2)])
         s2 = self._synthesize_noise(25, vol * 0.25, lowpass=2000, noise_type="white")
-        s1.play()
-        s2.play()
+        self._play(s1)
+        self._play(s2)
 
     def play_powerup(self) -> None:
         """Freudige Powerup-Melodie mit mehreren Stimmen"""
@@ -2012,10 +2913,10 @@ class SoundManager:
             s = self._synthesize_wave(
                 "sine", freq, 150, vol * 0.4, harmonics=[(2, 0.15)], tremolo=0.1
             )
-            s.play()
+            self._play(s)
         # Nachklingen
         s = self._synthesize_wave("sine", 1318, 300, vol * 0.3, fade_out=0.2)
-        s.play()
+        self._play(s)
 
     def play_music(self) -> None:
         """Atmosphärische Hintergrundmusik mit mehreren Schichten"""
@@ -2070,7 +2971,7 @@ class SoundManager:
                     volume,
                     harmonics=harmonics,
                 )
-                sound.play()
+                self._play(sound, music=True)
             except Exception:
                 pass
 
@@ -2093,7 +2994,7 @@ class SoundManager:
                                 play_note(
                                     pattern[idx],
                                     note_len,
-                                    self._effective_music_volume() * 0.1,
+                                    0.1,
                                     "triangle",
                                     [(2, 0.15), (3, 0.05)],
                                 )
@@ -2105,7 +3006,7 @@ class SoundManager:
                                 play_note(
                                     bass[idx],
                                     note_len * 2,
-                                    self._effective_music_volume() * 0.12,
+                                    0.12,
                                     "sine",
                                 )
 
@@ -2116,7 +3017,7 @@ class SoundManager:
                                 play_note(
                                     arp[idx],
                                     note_len // 2,
-                                    self._effective_music_volume() * 0.05,
+                                    0.05,
                                     "sine",
                                     [(2, 0.1)],
                                 )
@@ -2162,11 +3063,11 @@ class SoundManager:
             s = self._synthesize_wave(
                 "sine", freq, dur, vol * 0.4, harmonics=[(2, 0.2)], tremolo=0.05
             )
-            s.play()
+            self._play(s)
         # Abschluss-Akkord
         for freq in [523, 659, 784, 1046]:
             s = self._synthesize_wave("sine", freq, 600, vol * 0.2, fade_out=0.4)
-            s.play()
+            self._play(s)
 
     def play_lose(self) -> None:
         """Traurige Melodie - absteigend und langsam (non-blocking)"""
@@ -2186,7 +3087,7 @@ class SoundManager:
             s = self._synthesize_wave(
                 "triangle", freq, dur, vol * 0.35, harmonics=[(2, 0.1)], tremolo=0.08
             )
-            s.play()
+            self._play(s)
 
     def play_enemy_spawn(self) -> None:
         """Feindliches Aufploppen-Signal (non-blocking)"""
@@ -2195,8 +3096,8 @@ class SoundManager:
         vol = self._get_sfx_volume(0.15)
         s1 = self._synthesize_wave("square_soft", 150, 100, vol * 0.3)
         s2 = self._synthesize_wave("square_soft", 120, 120, vol * 0.25)
-        s1.play()
-        s2.play()
+        self._play(s1)
+        self._play(s2)
 
     def play_eagle_alert(self) -> None:
         """Eagle-Unterwegs-Warnung (non-blocking)"""
@@ -2204,7 +3105,7 @@ class SoundManager:
             return
         vol = self._get_sfx_volume(0.2)
         alert = self._synthesize_wave("square_soft", 440, 120, vol * 0.6)
-        alert.play()
+        self._play(alert)
 
     def _duck_music(self, _volume: float) -> None:
         """Senkt nur die effektive Musik, nie die Nutzereinstellung."""
@@ -2238,11 +3139,14 @@ class Player:
         self.last_direction = pygame.Vector2(0, -1)
         self.shoot_cooldown = 0
         self.respawn_timer = 0
+        self.spawn_protection = 0
         self.invulnerable = False
         self.shield_charges = 0
         self.double_shot_timer = 0
         self.double_shot_active = False
-        self.rotation_angle = 0
+        # Kanone und erster Schuss zeigen beide nach oben (last_direction).
+        self.rotation_angle = -90
+        self.visual = TankVisual(-90)
         self._movement_remainder = pygame.Vector2(0, 0)
 
     @property
@@ -2322,166 +3226,70 @@ class Player:
         )
 
     def draw_tank(self, surface) -> None:
-        """Zeichnet detaillierten Panzer mit Glow, animierten Ketten und 3D-Effekten"""
-        cx, cy = self.rect.centerx, self.rect.centery
-        size = self.rect.width
-        half = size // 2
+        """Zeichnet den Panzer als rotiertes Sprite mit Team-Glow und Statuseffekten."""
+        cx, cy = self.rect.center
         tick = pygame.time.get_ticks() / 1000
+        visual = self.visual
+        visual.track((cx, cy), self.rotation_angle, self.rotation_angle)
 
-        # AMBIENT GLOW unter dem Panzer (quantisiert und gecacht).
-        pulse = max(8, (int(30 + 20 * math.sin(tick * 3)) // 8) * 8)
-        glow_radius = int(size * 1.5)
-        glow = cached_circle_sprite(glow_radius, self.color, pulse)
-        surface.blit(glow, (cx - glow_radius - 1, cy - glow_radius - 1))
+        pulse = 0.5 + 0.5 * math.sin(tick * 3 + self.player_id)
+        add_glow(surface, cx, cy + 3, 46, self.color, 0.16 + 0.08 * pulse)
 
-        # Schatten unter dem Panzer (echtes Alpha)
-        draw_soft_shadow(surface, cx - half - 3, cy + half - 4, size + 6, 12, alpha=100)
-
-        # Ketten mit Animation und 3D-Effekt
-        chain_color = (70, 70, 70)
-        chain_dark = (50, 50, 50)
-        chain_width = 5
-        # Chain shadows
-        pygame.draw.rect(
-            surface,
-            (40, 40, 40),
-            (cx - half - chain_width - 1, cy - half + 1, chain_width, size + 2),
-        )
-        pygame.draw.rect(
-            surface, (40, 40, 40), (cx + half + 1, cy - half + 1, chain_width, size + 2)
-        )
-        # Main chains
-        pygame.draw.rect(
-            surface,
-            chain_color,
-            (cx - half - chain_width, cy - half, chain_width, size),
-        )
-        pygame.draw.rect(
-            surface, chain_color, (cx + half, cy - half, chain_width, size)
-        )
-        # Chain highlights
-        pygame.draw.rect(
-            surface, (100, 100, 100), (cx - half - chain_width, cy - half, 1, size)
-        )
-        pygame.draw.rect(surface, (100, 100, 100), (cx + half, cy - half, 1, size))
-        # Animierte Tread-Markierungen
-        tread_offset = int(tick * 20) % 8
-        for i in range(-half + tread_offset, half, 8):
-            pygame.draw.line(
+        blink = self.invulnerable and int(tick * 12) % 2 == 0
+        if not blink:
+            draw_tank_sprite(
                 surface,
-                chain_dark,
-                (cx - half - chain_width, cy + i),
-                (cx - half, cy + i),
-                1,
+                "player",
+                self.color,
+                (cx, cy),
+                visual.hull_angle,
+                visual.turret_angle,
+                visual.tread_frame,
             )
-            pygame.draw.line(
-                surface,
-                chain_dark,
-                (cx + half, cy + i),
-                (cx + half + chain_width, cy + i),
-                1,
-            )
+        if visual.hit_flash > 0:
+            add_glow(surface, cx, cy, 34, (255, 255, 255), visual.hit_flash / 10)
 
-        # Hauptkörper mit 3D-Effekt
-        pygame.draw.rect(
-            surface, (40, 40, 40), (cx - half + 2, cy - half + 6, size, size - 6)
-        )
-        pygame.draw.rect(
-            surface, self.color, (cx - half, cy - half + 4, size, size - 8)
-        )
-        # Körper-Highlight (oben)
-        pygame.draw.line(
-            surface,
-            lighten(self.color, 70),
-            (cx - half + 2, cy - half + 5),
-            (cx + half - 2, cy - half + 5),
-            1,
-        )
-        # Kontur
-        pygame.draw.rect(
-            surface, (60, 60, 60), (cx - half, cy - half + 4, size, size - 8), 1
-        )
-        # Panzerplatten-Linie
-        pygame.draw.line(
-            surface, (80, 80, 80), (cx - half + 4, cy), (cx + half - 4, cy), 1
-        )
+        aim_rad = math.radians(visual.turret_angle)
+        muzzle = (cx + math.cos(aim_rad) * 30, cy + math.sin(aim_rad) * 30)
+        if self.double_shot_active:
+            add_glow(surface, *muzzle, 12, (255, 200, 60), 0.5 + 0.3 * pulse)
 
-        # Turm mit Schatten und Highlight
-        turret_radius = half - 3
-        pygame.draw.circle(surface, (40, 40, 40), (cx + 2, cy + 2), turret_radius)
-        pygame.draw.circle(surface, darken(self.color, 25), (cx, cy), turret_radius)
-        pygame.draw.circle(
-            surface, lighten(self.color, 35), (cx - 1, cy - 1), turret_radius - 2, 1
-        )
-        pygame.draw.circle(surface, (70, 70, 70), (cx, cy), turret_radius, 1)
-        # Turm-Mittelteil
-        pygame.draw.circle(surface, darken(self.color, 50), (cx, cy), 5)
-        pygame.draw.circle(surface, lighten(self.color, 90), (cx, cy), 3)
+        if self.invulnerable:
+            ring = cached_ring_sprite(31 + int(2 * pulse), (255, 255, 255), 112, 2)
+            surface.blit(ring, ring.get_rect(center=(cx, cy)))
 
-        # Kanone mit Schatten, Highlight und Mündung
-        cannon_length = 22
-        cannon_width = 7
-        cannon_end_x = cx + math.cos(math.radians(self.rotation_angle)) * cannon_length
-        cannon_end_y = cy + math.sin(math.radians(self.rotation_angle)) * cannon_length
-        cannon_start_x = cx + math.cos(math.radians(self.rotation_angle)) * 5
-        cannon_start_y = cy + math.sin(math.radians(self.rotation_angle)) * 5
-        # Kanonen-Schatten
-        pygame.draw.line(
-            surface,
-            (50, 50, 50),
-            (cannon_start_x + 1, cannon_start_y + 2),
-            (cannon_end_x + 1, cannon_end_y + 2),
-            cannon_width + 1,
-        )
-        # Kanone
-        pygame.draw.line(
-            surface,
-            (90, 90, 90),
-            (cannon_start_x, cannon_start_y),
-            (cannon_end_x, cannon_end_y),
-            cannon_width,
-        )
-        # Kanonen-Highlight
-        highlight_end_x = cx + math.cos(math.radians(self.rotation_angle)) * (
-            cannon_length - 2
-        )
-        highlight_end_y = cy + math.sin(math.radians(self.rotation_angle)) * (
-            cannon_length - 2
-        )
-        highlight_start_x = cx + math.cos(math.radians(self.rotation_angle)) * 6
-        highlight_start_y = cy + math.sin(math.radians(self.rotation_angle)) * 6
-        pygame.draw.line(
-            surface,
-            (140, 140, 140),
-            (highlight_start_x, highlight_start_y),
-            (highlight_end_x, highlight_end_y),
-            2,
-        )
-        # Mündung
-        pygame.draw.circle(
-            surface, (60, 60, 60), (int(cannon_end_x), int(cannon_end_y)), 4
-        )
-        pygame.draw.circle(
-            surface, (40, 40, 40), (int(cannon_end_x), int(cannon_end_y)), 2
-        )
-
-        # Dezenter Ziel-Indikator: zeigt die aktuelle Schussrichtung als Retikel an.
-        if self.health > 0:
-            aim = (
-                pygame.Vector2(self.last_direction)
-                if self.last_direction.length() > 0
-                else pygame.Vector2(1, 0)
-            )
-            if aim.length() > 0:
-                aim.normalize_ip()
-                ax = int(cx + aim.x * 50)
-                ay = int(cy + aim.y * 50)
-                reticle = cached_ring_sprite(9, self.color, 96, 2)
-                surface.blit(
-                    reticle,
-                    (ax - reticle.get_width() // 2, ay - reticle.get_height() // 2),
+        if self.shield_charges > 0:
+            # Rotierende Hex-Schildblase, eine Kerbe pro verbleibender Ladung.
+            radius = 33
+            points = [
+                (
+                    cx + math.cos(tick * 1.4 + index * math.pi / 3) * radius,
+                    cy + math.sin(tick * 1.4 + index * math.pi / 3) * radius,
                 )
-                pygame.draw.circle(surface, self.color, (ax, ay), 2)
+                for index in range(6)
+            ]
+            add_glow(surface, cx, cy, 40, (40, 220, 255), 0.18 + 0.08 * pulse)
+            pygame.draw.polygon(surface, (120, 240, 255), points, 2)
+            for index in range(self.shield_charges):
+                px, py = points[index * 2 % 6]
+                pygame.draw.circle(surface, (220, 252, 255), (int(px), int(py)), 3)
+
+        # Dezentes Ziel-Retikel in Schussrichtung.
+        if self.health > 0:
+            ax = int(cx + math.cos(aim_rad) * 58)
+            ay = int(cy + math.sin(aim_rad) * 58)
+            reticle = cached_ring_sprite(8, self.color, 112, 2)
+            surface.blit(reticle, reticle.get_rect(center=(ax, ay)))
+            for step in (38, 46):
+                pygame.draw.circle(
+                    surface,
+                    self.color,
+                    (
+                        int(cx + math.cos(aim_rad) * step),
+                        int(cy + math.sin(aim_rad) * step),
+                    ),
+                    1,
+                )
 
     def take_damage(self, amount=1) -> bool:
         """Nimmt Schaden, wenn unverwundbar oder Shield aktiv, ignoriert Schaden"""
@@ -2505,9 +3313,12 @@ class Player:
         if self.shoot_cooldown > 0:
             self.shoot_cooldown -= 1
 
-        # Respawn Timer / kurze Spawn-Unverwundbarkeit
+        # Respawn: kurz eingefroren, danach mit Bewegungsfreiheit geschuetzt.
         if self.respawn_timer > 0:
             self.respawn_timer -= 1
+            self.invulnerable = True
+        elif self.spawn_protection > 0:
+            self.spawn_protection -= 1
             self.invulnerable = True
         elif self.invulnerable:
             self.invulnerable = False
@@ -2532,31 +3343,23 @@ class Player:
         )
 
     def draw_health_bar(self, surface) -> None:
-        """Zeichnet Health-Bar über dem Panzer"""
-        cx, cy = self.rect.centerx, self.rect.top - 9
-        bar_width = 30
-        bar_height = 4
-
-        # Hintergrund
-        pygame.draw.rect(
-            surface, (50, 50, 50), (cx - bar_width // 2, cy, bar_width, bar_height)
-        )
-
-        # Health-Füllung
-        health_ratio = max(0.0, self.health / (Config.MAX_LIVES * 2))
-        color = (
-            (0, 255, 0) if not self.invulnerable else (255, 255, 0)
-        )  # Gelb wenn unverwundbar
-        pygame.draw.rect(
+        """Segmentierte Lebensleiste ueber dem Panzer."""
+        ratio = max(0.0, self.health / (Config.MAX_LIVES * 2))
+        if self.invulnerable:
+            color = (255, 235, 120)
+        elif ratio > 0.5:
+            color = (90, 235, 120)
+        elif ratio > 0.25:
+            color = (255, 200, 70)
+        else:
+            color = (255, 80, 80)
+        draw_status_bar(
             surface,
+            self.rect.centerx,
+            self.rect.top - 13,
+            ratio,
             color,
-            (cx - bar_width // 2, cy, bar_width * health_ratio, bar_height),
-        )
-        pygame.draw.rect(
-            surface,
-            (100, 100, 100),
-            (cx - bar_width // 2, cy, bar_width, bar_height),
-            1,
+            segments=Config.MAX_LIVES * 2,
         )
 
     def draw(self, surface) -> None:
@@ -2660,37 +3463,72 @@ class EnemyAI:
         return None
 
     def _patrol(self, walls) -> None:
-        """Patrouille mit mehreren Wegpunkten in einer Route"""
-        # Generiere neue Patrol-Route wenn nötig
+        """Patrouille ueber freie Wegpunkte; haengt der Panzer, neue Route."""
+        enemy = self.enemy
         if not self.patrol_points or self.current_patrol_index >= len(
             self.patrol_points
         ):
-            center_x, center_y = self.enemy.rect.centerx, self.enemy.rect.centery
-            # Generiere 3-5 Wegpunkte in der Nähe
-            num_points = random.randint(3, 5)
-            self.patrol_points = []
-            for _ in range(num_points):
-                angle = random.uniform(0, 2 * math.pi)
-                radius = random.randint(80, 200)
-                tx = center_x + int(math.cos(angle) * radius)
-                ty = center_y + int(math.sin(angle) * radius)
-                # Begrenze auf Spielfeld
-                tx = max(Config.GRID_SIZE, min(Config.WIDTH - Config.GRID_SIZE, tx))
-                ty = max(Config.GRID_SIZE, min(Config.HEIGHT - Config.GRID_SIZE, ty))
-                self.patrol_points.append((tx, ty))
+            self.patrol_points = self._build_patrol_route(walls)
             self.current_patrol_index = 0
+            self.stuck_timer = 0
 
         target = self.patrol_points[self.current_patrol_index]
-        self.enemy.move_toward(target, walls)
+        before = enemy.rect.center
+        enemy.move_toward(target, walls)
+        if enemy.rect.center == before:
+            self.stuck_timer += 1
+        else:
+            self.stuck_timer = 0
+
+        if self.stuck_timer > 30:
+            # Blockiert (Wand, anderer Panzer): Route verwerfen statt ewig warten.
+            self.patrol_points = []
+            self.stuck_timer = 0
+            return
 
         distance = math.hypot(
-            self.enemy.rect.centerx - target[0], self.enemy.rect.centery - target[1]
+            enemy.rect.centerx - target[0], enemy.rect.centery - target[1]
         )
         if distance < 30:
             self.current_patrol_index += 1
             if self.current_patrol_index >= len(self.patrol_points):
-                # Route zurücksetzen für nächste Runde
                 self.patrol_points = []
+
+    def _build_patrol_route(self, walls):
+        """3-5 erreichbare Wegpunkte; in Verteidigungsmodi Richtung Adlerbasis."""
+        enemy = self.enemy
+        cx, cy = enemy.rect.center
+        heading = None
+        game = enemy.game
+        if (
+            game is not None
+            and game.eagle is not None
+            and game.eagle.state == EagleState.PROTECTED
+        ):
+            goal = game.eagle.rect.center
+            heading = math.atan2(goal[1] - cy, goal[0] - cx)
+        size = Config.GRID_SIZE - 10
+        probe = pygame.Rect(0, 0, size, size)
+        points = []
+        for _ in range(random.randint(3, 5)):
+            tx, ty = cx, cy
+            for _attempt in range(8):
+                if heading is not None:
+                    angle = heading + random.uniform(-1.1, 1.1)
+                else:
+                    angle = random.uniform(0, 2 * math.pi)
+                radius = random.randint(80, 200)
+                tx = cx + int(math.cos(angle) * radius)
+                ty = cy + int(math.sin(angle) * radius)
+                tx = max(Config.GRID_SIZE, min(Config.WIDTH - Config.GRID_SIZE, tx))
+                ty = max(Config.GRID_SIZE, min(Config.HEIGHT - Config.GRID_SIZE, ty))
+                probe.center = (tx, ty)
+                if not any(probe.colliderect(wall.rect) for wall in walls):
+                    break
+            points.append((tx, ty))
+            if heading is not None:
+                cx, cy = tx, ty
+        return points
 
     def _chase(self, players, walls) -> None:
         """Intelligente Jagd-Logik mit Wand-Vermeidung"""
@@ -2865,19 +3703,19 @@ class Enemy:
             self.speed = Config.SCOUT_SPEED
             self.health = Config.SCOUT_HP
             self.shoot_cooldown = 45  # Seltener schießen
-            self.color = (255, 165, 0)  # Orange
+            self.color = (245, 150, 45)  # Bernstein
             self.score = Config.ENEMY_SCORE // 2
         elif enemy_type == EnemyType.GUNNER:
             self.speed = Config.GUNNER_SPEED
             self.health = Config.GUNNER_HP
             self.shoot_cooldown = 90  # Mittel schießen
-            self.color = Config.COLOR_ENEMY
+            self.color = (225, 58, 48)  # Rostrot
             self.score = Config.ENEMY_SCORE
         else:  # BRUTE
             self.speed = Config.BRUTE_SPEED
             self.health = Config.BRUTE_HP
             self.shoot_cooldown = 180  # Sehr selten schießen
-            self.color = (139, 69, 19)  # Braun
+            self.color = (170, 74, 44)  # Schwerer Rost
             self.score = Config.ENEMY_SCORE * 2
 
         self.max_health = self.health
@@ -3054,113 +3892,35 @@ class Enemy:
         return self.max_health
 
     def draw(self, surface) -> None:
-        """Zeichnet detaillierten Enemy-Panzer mit Bedrohlichkeit und Glow"""
-        cx, cy = self.rect.centerx, self.rect.centery
-        size = self.rect.width
-        half = size // 2
-        tick = pygame.time.get_ticks() / 1000
-
-        # Bedrohlicher roter Glow aus dem quantisierten Sprite-Cache.
-        pulse = max(8, (int(25 + 15 * math.sin(tick * 4)) // 8) * 8)
-        glow_radius = int(size * 1.25)
-        glow = cached_circle_sprite(glow_radius, (255, 50, 50), pulse)
-        surface.blit(glow, (cx - glow_radius - 1, cy - glow_radius - 1))
-
-        # Schatten (echtes Alpha)
-        draw_soft_shadow(surface, cx - half - 2, cy + half - 4, size + 4, 10, alpha=90)
-
-        # Ketten mit 3D-Effekt
-        chain_color = (60, 60, 60)
-        chain_width = 4
-        pygame.draw.rect(
+        """Zeichnet den Rust-Panzer als rotiertes Sprite mit Bedrohungs-Glow."""
+        cx, cy = self.rect.center
+        visual = getattr(self, "visual", None)
+        if visual is None:
+            visual = self.visual = TankVisual(90)
+        visual.track((cx, cy), self.rotation_angle)
+        add_glow(surface, cx, cy + 3, 40, (255, 60, 40), 0.1)
+        draw_tank_sprite(
             surface,
-            (40, 40, 40),
-            (cx - half - chain_width - 1, cy - half + 1, chain_width, size + 2),
+            self.enemy_type,
+            self.color,
+            (cx, cy),
+            visual.hull_angle,
+            visual.turret_angle,
+            visual.tread_frame,
         )
-        pygame.draw.rect(
-            surface,
-            chain_color,
-            (cx - half - chain_width, cy - half, chain_width, size),
-        )
-        pygame.draw.rect(
-            surface, chain_color, (cx + half, cy - half, chain_width, size)
-        )
-        pygame.draw.rect(
-            surface, (90, 90, 90), (cx - half - chain_width, cy - half, 1, size)
-        )
-        pygame.draw.rect(surface, (90, 90, 90), (cx + half, cy - half, 1, size))
-
-        # Hauptkörper mit Schatten und Highlight
-        pygame.draw.rect(
-            surface, (35, 35, 35), (cx - half + 1, cy - half + 5, size, size - 5)
-        )
-        pygame.draw.rect(
-            surface, self.color, (cx - half, cy - half + 4, size, size - 8)
-        )
-        pygame.draw.line(
-            surface,
-            lighten(self.color, 60),
-            (cx - half + 2, cy - half + 5),
-            (cx + half - 2, cy - half + 5),
-            1,
-        )
-        pygame.draw.rect(
-            surface, (70, 30, 30), (cx - half, cy - half + 4, size, size - 8), 1
-        )
-
-        # Turm mit Schatten und Highlight
-        turret_radius = half - 3
-        pygame.draw.circle(surface, (40, 20, 20), (cx + 2, cy + 2), turret_radius)
-        pygame.draw.circle(surface, darken(self.color, 25), (cx, cy), turret_radius)
-        pygame.draw.circle(
-            surface, lighten(self.color, 40), (cx - 1, cy - 1), turret_radius - 2, 1
-        )
-        pygame.draw.circle(surface, (70, 30, 30), (cx, cy), turret_radius, 1)
-        pygame.draw.circle(surface, (200, 50, 50), (cx, cy), 5)
-
-        # Kanone mit Schatten und Highlight
-        cannon_length = 20
-        cannon_width = 6
-        cannon_end_x = cx + math.cos(math.radians(self.rotation_angle)) * cannon_length
-        cannon_end_y = cy + math.sin(math.radians(self.rotation_angle)) * cannon_length
-        pygame.draw.line(
-            surface,
-            (50, 20, 20),
-            (cx + 1, cy + 2),
-            (cannon_end_x + 1, cannon_end_y + 2),
-            cannon_width,
-        )
-        pygame.draw.line(
-            surface, (100, 50, 50), (cx, cy), (cannon_end_x, cannon_end_y), cannon_width
-        )
-        highlight_len = int(cannon_length * 0.6)
-        hx = cx + math.cos(math.radians(self.rotation_angle)) * highlight_len
-        hy = cy + math.sin(math.radians(self.rotation_angle)) * highlight_len
-        pygame.draw.line(surface, (180, 80, 80), (cx, cy), (hx, hy), 2)
-        pygame.draw.circle(
-            surface, (60, 25, 25), (int(cannon_end_x), int(cannon_end_y)), 3
-        )
+        if visual.hit_flash > 0:
+            add_glow(surface, cx, cy, 34, (255, 255, 255), visual.hit_flash / 10)
 
     def draw_health_bar(self, surface) -> None:
-        cx, cy = self.rect.centerx, self.rect.top - 9
-        bar_width = 30
-        bar_height = 4
-
-        pygame.draw.rect(
-            surface, (50, 50, 50), (cx - bar_width // 2, cy, bar_width, bar_height)
-        )
-
-        health_ratio = self.health / self.get_max_health()
-        pygame.draw.rect(
+        ratio = self.health / max(1, self.get_max_health())
+        color = (255, 90, 70) if ratio > 0.34 else (255, 60, 150)
+        draw_status_bar(
             surface,
-            (255, 0, 0),
-            (cx - bar_width // 2, cy, bar_width * health_ratio, bar_height),
-        )
-        pygame.draw.rect(
-            surface,
-            (100, 100, 100),
-            (cx - bar_width // 2, cy, bar_width, bar_height),
-            1,
+            self.rect.centerx,
+            self.rect.top - 13,
+            ratio,
+            color,
+            segments=self.get_max_health(),
         )
 
 
@@ -3188,10 +3948,12 @@ class WaveManager:
         if any(test_rect.colliderect(wall.rect) for wall in walls):
             return False
 
-        # Mindestens 2 Grid-Zellen Abstand zu Spielern
+        # Mindestens 4 Grid-Zellen Abstand zu Spielern (Mittelpunkt zu Mittelpunkt)
+        cx = x + (Config.GRID_SIZE - 10) // 2
+        cy = y + (Config.GRID_SIZE - 10) // 2
         for player in players:
-            dist = math.hypot(x - player.rect.centerx, y - player.rect.centery)
-            if dist < Config.GRID_SIZE * 2:
+            dist = math.hypot(cx - player.rect.centerx, cy - player.rect.centery)
+            if dist < Config.GRID_SIZE * 4:
                 return False
 
         # Mindestens 2 Grid-Zellen Abstand zum Eagle
@@ -4471,6 +5233,9 @@ class GameManager:
         self._text_cache = OrderedDict()
         self._fit_font_cache = OrderedDict()
         self._menu_background_cache = {}
+        self._title_cache: dict[tuple[str, int], pygame.Surface] = {}
+        self._ellipsis_cache: OrderedDict = OrderedDict()
+        self._hud_regions: list[pygame.Rect] | None = None
 
         self.sound_manager = SoundManager()
         self.background = BackgroundRenderer()
@@ -4483,16 +5248,13 @@ class GameManager:
             (Config.WIDTH, Config.HEIGHT),
         ).convert()
         self._world_base_dirty = True
-        thickness = 26
-        warning_color = (255, 40, 40, 255)
-        self._low_hp_horizontal = pygame.Surface(
-            (Config.WIDTH, thickness), pygame.SRCALPHA
-        )
-        self._low_hp_horizontal.fill(warning_color)
-        self._low_hp_vertical = pygame.Surface(
-            (thickness, Config.HEIGHT), pygame.SRCALPHA
-        )
-        self._low_hp_vertical.fill(warning_color)
+        self._hud_layer = pygame.Surface((Config.WIDTH, Config.HEIGHT), pygame.SRCALPHA)
+        self._floor_surface: pygame.Surface | None = None
+        self._floor_map: str | None = None
+        self._decals: deque = deque(maxlen=Config.MAX_DECALS)
+        self.effects: list[Effect] = []
+        self.popups: list[FloatingText] = []
+        self._end_screen_ticks = -Config.END_SCREEN_INPUT_LOCK_MS
 
         # Game entities
         self.players: list[Player] = []
@@ -4542,6 +5304,11 @@ class GameManager:
         # Menü-Fokus für Tastatur-, Maus- und Touch-Bedienung
         self.main_menu_index = 1  # Horde als empfohlener Standard
         self.overlay_button_index = 0
+        self._player_spawn_preferred: list[tuple[int, int]] = []
+        self._player_spawn_avoid: list[tuple[int, int]] = []
+        self.stats = {1: self._fresh_stats(), 2: self._fresh_stats()}
+        self.announcement: tuple[str, str, tuple[int, int, int]] | None = None
+        self.announcement_frames = 0
 
     @staticmethod
     def _set_icon() -> None:
@@ -4599,6 +5366,9 @@ class GameManager:
         return "Co-op AN" if self.coop_enabled else "Solo"
 
     def _time_limit_for_mode(self, mode) -> int:
+        """Sekunden bis Zeitablauf; 0 bedeutet ohne Limit (Horde)."""
+        if mode == GameMode.HORDE:
+            return 0
         return Config.FFA_TIME_LIMIT if mode == GameMode.FFA else Config.TIME_LIMIT
 
     def _cycle_difficulty(self) -> None:
@@ -4628,7 +5398,11 @@ class GameManager:
         self.bullets = []
         self.particles = []
         self.powerups = []
+        self.effects = []
+        self.popups = []
+        self._decals.clear()
         self.score = {1: 0, 2: 0}
+        self.stats = {1: self._fresh_stats(), 2: self._fresh_stats()}
         self.screen_shake = 0
         self.game_mode = mode
         self.selected_map = map_type
@@ -4661,8 +5435,29 @@ class GameManager:
         # Setup level
         self._setup_level()
 
-    def _find_free_positions(self, walls, count, offset=50, min_distance=None):
+    def _find_free_positions(
+        self,
+        walls,
+        count,
+        offset=50,
+        min_distance=None,
+        avoid_points=(),
+        avoid_distance=0,
+    ):
         """Findet freie, nicht überlappende Positionen ohne deterministische Top-Left-Bias."""
+        if avoid_points:
+            positions = self._find_free_positions(walls, count, offset, min_distance)
+            safe = [
+                (x, y)
+                for x, y in self._find_free_positions(
+                    walls, count * 12, offset, min_distance
+                )
+                if all(
+                    math.hypot(x + 20 - ax, y + 20 - ay) >= avoid_distance
+                    for ax, ay in avoid_points
+                )
+            ]
+            return safe[:count] if len(safe) >= count else positions
         positions = []
         min_distance = min_distance or Config.GRID_SIZE * 2
         occupied_rects = [p.rect for p in self.players if p.alive] + [
@@ -4741,7 +5536,25 @@ class GameManager:
 
     def _spawn_players(self, team_id="pythons") -> None:
         player_count = 2 if self.coop_enabled else 1
-        positions = self._find_free_positions(self.walls, player_count, 100)
+        positions = []
+        size = Config.GRID_SIZE - 10
+        for x, y in self._player_spawn_preferred:
+            rect = pygame.Rect(x, y, size, size)
+            safe = all(
+                math.dist(rect.center, point) >= 320
+                for point in self._player_spawn_avoid
+            )
+            if safe and not any(rect.colliderect(wall.rect) for wall in self.walls):
+                positions.append((x, y))
+        positions = positions[:player_count]
+        if len(positions) < player_count:
+            positions += self._find_free_positions(
+                self.walls,
+                player_count - len(positions),
+                100,
+                avoid_points=self._player_spawn_avoid,
+                avoid_distance=320,
+            )
         colors = {1: Config.COLOR_P1, 2: Config.COLOR_P2}
         for idx in range(player_count):
             if idx >= len(positions):
@@ -4791,8 +5604,15 @@ class GameManager:
                 Difficulty.AI_POOL * ((num_enemies // len(Difficulty.AI_POOL)) + 1)
             )[:num_enemies]
             random.shuffle(mixed_difficulties)
+        player_centers = [player.rect.center for player in self.players]
         for i in range(num_enemies):
-            positions = self._find_free_positions(self.walls, 1, 50)
+            positions = self._find_free_positions(
+                self.walls,
+                1,
+                50,
+                avoid_points=player_centers,
+                avoid_distance=300,
+            )
             if not positions:
                 continue
             x, y = positions[0]
@@ -4828,10 +5648,19 @@ class GameManager:
 
     def _setup_mission_mode(self) -> None:
         """Setup Missionen: drei kurze Tutorial-Questkarten mit eigener Gegnerplatzierung."""
-        self._spawn_players(team_id="pythons")
         mission = Config.MISSION_DATA.get(
             self.selected_map, Config.MISSION_DATA["mission_1"]
         )
+        # Freigeraeumte Startzone unten links; nie direkt neben Story-Gegnern.
+        start_y = Config.HEIGHT - Config.GRID_SIZE * 5 + 5
+        self._player_spawn_preferred = [
+            (Config.GRID_SIZE * 2 + 5, start_y),
+            (Config.GRID_SIZE * 2 + 5, start_y - Config.GRID_SIZE),
+        ]
+        self._player_spawn_avoid = [(x + 20, y + 20) for x, y, *_ in mission["enemies"]]
+        self._spawn_players(team_id="pythons")
+        self._player_spawn_preferred = []
+        self._player_spawn_avoid = []
         self.mission = f"{mission['title']} ({mission['difficulty']})"
         self.mission_intro_text = mission["intro"].format(player=self.player_name)
         self.mission_victory_text = mission["victory"].format(player=self.player_name)
@@ -4951,7 +5780,12 @@ class GameManager:
             if event.type != pygame.KEYDOWN:
                 continue
 
-            if event.key in (pygame.K_f, pygame.K_F11) or (
+            fullscreen_keys = (
+                (pygame.K_F11,)
+                if self.game_state == GameState.PLAYING
+                else (pygame.K_f, pygame.K_F11)
+            )
+            if event.key in fullscreen_keys or (
                 event.key in (pygame.K_RETURN, pygame.K_KP_ENTER)
                 and getattr(event, "mod", 0) & pygame.KMOD_ALT
             ):
@@ -5020,9 +5854,9 @@ class GameManager:
                     # D ist dokumentiert = Schwierigkeit; Rechts nur per Pfeiltaste.
                     self.selected_map = maps[(idx + 1) % len(maps)]
                 elif event.key in (pygame.K_UP, pygame.K_w):
-                    self.selected_map = maps[(idx - 2) % len(maps)]
+                    self.selected_map = maps[idx - 2 if idx >= 2 else idx]
                 elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    self.selected_map = maps[(idx + 2) % len(maps)]
+                    self.selected_map = maps[idx + 2 if idx + 2 < len(maps) else idx]
                 elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                     self._start_game()
                 elif event.key in (pygame.K_ESCAPE, pygame.K_BACKSPACE):
@@ -5080,6 +5914,12 @@ class GameManager:
 
             elif self.game_state in (GameState.GAME_OVER, GameState.VICTORY):
                 buttons = self._overlay_buttons_for_state()
+                if self._end_screen_locked() and event.key in (
+                    pygame.K_RETURN,
+                    pygame.K_KP_ENTER,
+                    pygame.K_SPACE,
+                ):
+                    continue
                 if event.key in (pygame.K_UP, pygame.K_w, pygame.K_LEFT, pygame.K_a):
                     self.overlay_button_index = (self.overlay_button_index - 1) % len(
                         buttons
@@ -5227,11 +6067,20 @@ class GameManager:
         self.sound_manager.stop_music()
         self.overlay_button_index = 0
         self.game_state = GameState.GAME_OVER
+        self._end_screen_ticks = pygame.time.get_ticks()
 
     def _enter_victory(self) -> None:
         self.sound_manager.stop_music()
         self.overlay_button_index = 0
         self.game_state = GameState.VICTORY
+        self._end_screen_ticks = pygame.time.get_ticks()
+
+    def _end_screen_locked(self) -> bool:
+        """Feuertasten duerfen den Endscreen nicht sofort wegklicken."""
+        return (
+            pygame.time.get_ticks() - self._end_screen_ticks
+            < Config.END_SCREEN_INPUT_LOCK_MS
+        )
 
     def update(self) -> None:
         """Update Game-Logik"""
@@ -5251,7 +6100,7 @@ class GameManager:
 
         # Time Limit
         self.game_time += 1
-        if self.game_time >= self.time_limit * Config.FPS:
+        if self.time_limit and self.game_time >= self.time_limit * Config.FPS:
             self._enter_game_over()
             return
 
@@ -5282,6 +6131,9 @@ class GameManager:
                     new_bullets = bullet if isinstance(bullet, list) else [bullet]
                     room = Config.MAX_BULLETS - len(self.bullets)
                     self.bullets.extend(new_bullets[:room])
+                    for fired in new_bullets[:room]:
+                        self._muzzle_flash(fired)
+                    self.stats[player.player_id]["shots"] += len(new_bullets[:room])
                     self.sound_manager.play_shoot()
 
         # Update Enemies
@@ -5296,6 +6148,7 @@ class GameManager:
             new_bullet = enemy.update_ai(active_players, self.walls, eagle_pos)
             if new_bullet and len(self.bullets) < Config.MAX_BULLETS:
                 self.bullets.append(new_bullet)
+                self._muzzle_flash(new_bullet)
 
         # Modus-spezifische Siegbedingungen.
         if self.game_mode == GameMode.FFA:
@@ -5325,17 +6178,30 @@ class GameManager:
 
             # Check for wave completion
             if self.wave_manager.wave_complete:
+                # Bonus und Reparatur gibt es auch fuer die letzte Welle.
+                self._award_wave_bonus()
+                if self.eagle:
+                    self.eagle.repair(Config.EAGLE_WAVE_REPAIR)
                 if self.wave_manager.current_wave >= self.wave_manager.total_waves:
                     self._enter_victory()
                     return
                 self.wave_manager.next_wave()
-                self._award_wave_bonus()
-                if self.eagle:
-                    self.eagle.repair(Config.EAGLE_WAVE_REPAIR)
                 self.screen_shake = 10
-                # Boss-Welle Mission
+                wave = self.wave_manager.current_wave
                 if self.wave_manager.is_boss_wave:
                     self.mission = "Bosswelle - Adlerbasis verteidigen!"
+                    self._announce(
+                        "BOSSWELLE",
+                        f"{self.wave_manager.enemies_to_spawn} Rust-Panzer rollen an",
+                        (255, 90, 90),
+                    )
+                else:
+                    self._announce(
+                        f"WELLE {wave}",
+                        f"+{Config.WAVE_SCORE} Bonus  •  "
+                        f"{self.wave_manager.enemies_to_spawn} Gegner",
+                        (255, 200, 80),
+                    )
 
         # Update Particles und Powerups ohne quadratische list.remove-Schleifen.
         for particle in self.particles:
@@ -5343,6 +6209,9 @@ class GameManager:
         self.particles = [particle for particle in self.particles if particle.life > 0]
         for powerup in self.powerups:
             powerup.update()
+        self._update_effects()
+        if self.announcement_frames > 0:
+            self.announcement_frames -= 1
 
         # Screen Shake dekrementieren
         if self.screen_shake > 0:
@@ -5358,9 +6227,10 @@ class GameManager:
                 self._create_particles(
                     bullet.rect.center,
                     Config.COLOR_SPARK[0],
-                    3,
+                    5,
                     "sparks",
                 )
+                self._add_effect("flash", *bullet.rect.center, 22, (255, 220, 160), 6)
                 self.sound_manager.play_bullet_hit()
                 self.bullets.remove(bullet)
                 continue
@@ -5371,9 +6241,12 @@ class GameManager:
                 if result.destructible and bullet.owner in ("player1", "player2"):
                     self._award_score(bullet.owner, Config.BRICK_SCORE)
                     self.screen_shake = 5
-                    self._create_small_explosion(result.rect.center)
                     self.sound_manager.play_brick_destroy()
+                    player = self._player_from_owner(bullet.owner)
+                    if player:
+                        self.stats[player.player_id]["bricks"] += 1
                 if result.destructible and result in self.walls:
+                    self._create_wall_debris(result)
                     self.walls.remove(result)
                     self._world_base_dirty = True
                 self.bullets.remove(bullet)
@@ -5416,6 +6289,21 @@ class GameManager:
                         self.screen_shake = 5
                     if powerup in self.powerups:
                         self.powerups.remove(powerup)
+                    labels = {
+                        Powerup.SHIELD: "SCHILD",
+                        Powerup.DOUBLE_SHOT: "2x SCHUSS",
+                        Powerup.REPAIR: "REPARATUR",
+                    }
+                    px, py = powerup.rect.center
+                    self._add_effect("ring", px, py, 60, powerup.color, 20)
+                    self._add_effect("flash", px, py, 60, powerup.color, 14)
+                    self._add_popup(
+                        labels.get(powerup.powerup_type, "POWERUP"),
+                        px,
+                        py - 30,
+                        lighten(powerup.color, 60),
+                    )
+                    self.stats[player.player_id]["powerups"] += 1
                     self.sound_manager.play_powerup()
                     break
 
@@ -5458,9 +6346,12 @@ class GameManager:
                 if player.health > 0:
                     if player.take_damage(1):
                         self.screen_shake = 5
+                        player.visual.hit_flash = 10
                         self._create_small_explosion(bullet.rect.center)
                         self.sound_manager.play_impact_light()
                         if player.health <= 0:
+                            self._create_explosion(player.rect.center)
+                            self.screen_shake = 14
                             player.lives -= 1
                             if player.lives <= 0:
                                 player.lives = 0
@@ -5479,10 +6370,15 @@ class GameManager:
                                 player.rect.y = py
                                 player._movement_remainder.update(0, 0)
                                 player.health = Config.MAX_LIVES * 2
-                                player.respawn_timer = (
-                                    Config.RESPAWN_COOLDOWN * Config.FPS
-                                )  # In Frames
+                                # Kurz einfrieren, danach mit Bewegungsfreiheit
+                                # noch einige Sekunden geschuetzt.
+                                player.respawn_timer = Config.SPAWN_FREEZE_FRAMES
+                                player.spawn_protection = Config.SPAWN_PROTECTION_FRAMES
                                 player.invulnerable = True
+                                player._track_anchor = None
+                                self._add_effect(
+                                    "ring", px + 20, py + 20, 70, player.color, 24
+                                )
                     else:
                         self.screen_shake = max(self.screen_shake, 3)
                         self._create_particles(
@@ -5508,20 +6404,124 @@ class GameManager:
                 if friendly:
                     continue
                 if bullet.owner in ["player1", "player2", "enemy"]:
+                    shooter = self._player_from_owner(bullet.owner)
+                    if shooter:
+                        self.stats[shooter.player_id]["hits"] += 1
                     if e.take_damage():
                         if e in self.enemies:
                             self.enemies.remove(e)
-                        if bullet.owner in ["player1", "player2"]:
+                        if shooter:
                             self._award_score(bullet.owner, e.score)
+                            self.stats[shooter.player_id]["kills"] += 1
+                            self._add_popup(
+                                f"+{e.score}",
+                                e.rect.centerx,
+                                e.rect.top - 10,
+                                lighten(shooter.color, 40),
+                            )
                         self.screen_shake = 10
                         self._create_explosion(e.rect.center)
                         self.sound_manager.play_tank_explosion()
                     else:
+                        visual = getattr(e, "visual", None)
+                        if visual is not None:
+                            visual.hit_flash = 10
                         self._create_small_explosion(bullet.rect.center)
                         self.sound_manager.play_impact_heavy()
                     if bullet in self.bullets:
                         self.bullets.remove(bullet)
                 break
+
+    @staticmethod
+    def _fresh_stats():
+        return {"kills": 0, "bricks": 0, "shots": 0, "hits": 0, "powerups": 0}
+
+    # ------------------------------------------------------------------
+    # Welt-Ebene: Bodencache, Decals und Waende
+    # ------------------------------------------------------------------
+    def _rebuild_world_base(self) -> None:
+        if self._floor_map != self.selected_map or self._floor_surface is None:
+            floor = pygame.Surface((Config.WIDTH, Config.HEIGHT)).convert()
+            self.background.draw(floor, self.selected_map)
+            self._floor_surface = floor
+            self._floor_map = self.selected_map
+        base = self._world_base_surface
+        base.blit(self._floor_surface, (0, 0))
+        for decal in self._decals:
+            self._blit_decal(base, decal)
+        render_walls(base, self.walls, self.selected_map)
+        self._world_base_dirty = False
+
+    @staticmethod
+    def _blit_decal(target, decal) -> None:
+        kind, x, y, param = decal
+        if kind == "track":
+            sprite = _track_sprite(param)
+        elif kind == "scorch":
+            sprite = _scorch_sprite(*param)
+        else:
+            sprite = _rubble_sprite(*param)
+        target.blit(
+            sprite,
+            (int(x) - sprite.get_width() // 2, int(y) - sprite.get_height() // 2),
+        )
+
+    def _add_decal(self, kind, x, y, param) -> None:
+        decal = (kind, x, y, param)
+        self._decals.append(decal)
+        if not self._world_base_dirty:
+            self._blit_decal(self._world_base_surface, decal)
+
+    def _update_tracks(self, tank) -> None:
+        """Hinterlaesst alle paar Pixel einen Kettenabdruck auf dem Boden."""
+        center = tank.rect.center
+        anchor = getattr(tank, "_track_anchor", None)
+        if anchor is None:
+            tank._track_anchor = center
+            return
+        if math.hypot(center[0] - anchor[0], center[1] - anchor[1]) < 11:
+            return
+        visual = getattr(tank, "visual", None)
+        angle = _snap_angle(visual.hull_angle if visual else 0)
+        self._add_decal("track", center[0], center[1], angle)
+        tank._track_anchor = center
+
+    # ------------------------------------------------------------------
+    # Kurzlebige Effekte
+    # ------------------------------------------------------------------
+    def _add_effect(self, kind, x, y, radius, color, life, angle=0.0) -> None:
+        if len(self.effects) >= Config.MAX_EFFECTS:
+            self.effects.pop(0)
+        self.effects.append(Effect(kind, x, y, radius, color, life, angle))
+
+    def _add_popup(self, text, x, y, color, size=26) -> None:
+        if len(self.popups) >= Config.MAX_POPUPS:
+            self.popups.pop(0)
+        font = self._get_font(size, True)
+        surface = font.render(str(text), True, color)
+        outlined = pygame.Surface(
+            (surface.get_width() + 4, surface.get_height() + 4), pygame.SRCALPHA
+        )
+        shadow = font.render(str(text), True, (0, 0, 0))
+        for dx, dy in ((0, 2), (2, 0), (4, 2), (2, 4), (3, 3)):
+            outlined.blit(shadow, (dx, dy))
+        outlined.blit(surface, (2, 2))
+        self.popups.append(FloatingText(outlined, x, y))
+
+    def _muzzle_flash(self, bullet) -> None:
+        direction = bullet.direction
+        angle = math.degrees(math.atan2(direction.y, direction.x))
+        x, y = bullet.rect.center
+        self._add_effect("muzzle", x, y, 20, (255, 196, 110), 6, angle)
+        self._create_particles((x, y), Config.COLOR_SPARK[0], 2, "sparks")
+
+    def _update_effects(self) -> None:
+        for effect in self.effects:
+            effect.update()
+        self.effects = [effect for effect in self.effects if effect.life > 0]
+        for popup in self.popups:
+            popup.update()
+        self.popups = [popup for popup in self.popups if popup.age < popup.frames]
 
     def _create_particles(self, position, color, count, particle_type="normal") -> None:
         """Erstellt Partikel, ohne die Gameplay-Zufallsfolge zu beeinflussen."""
@@ -5533,14 +6533,17 @@ class GameManager:
         for _ in range(actual_count):
             angle = rng.uniform(0, 2 * math.pi)
             if particle_type == "explosion":
-                speed = rng.uniform(1, 8)
-                size = rng.uniform(2, 6)
+                speed = rng.uniform(0.8, 5.5)
+                size = rng.uniform(3, 7)
             elif particle_type == "smoke":
-                speed = rng.uniform(0.5, 3)
-                size = rng.uniform(3, 8)
+                speed = rng.uniform(0.4, 2.2)
+                size = rng.uniform(4, 8)
             elif particle_type == "sparks":
-                speed = rng.uniform(3, 10)
+                speed = rng.uniform(3, 9)
                 size = rng.uniform(1, 3)
+            elif particle_type == "debris":
+                speed = rng.uniform(2, 7)
+                size = rng.uniform(2, 5)
             else:
                 speed = rng.uniform(2, 6)
                 size = 2
@@ -5549,71 +6552,61 @@ class GameManager:
             vy = math.sin(angle) * speed
 
             if particle_type == "explosion":
-                fire_color = rng.choice(Config.COLOR_FIRE)
-                self.particles.append(
-                    Particle(
-                        position[0] + rng.uniform(-5, 5),
-                        position[1] + rng.uniform(-5, 5),
-                        fire_color,
-                        vx,
-                        vy,
-                        rng.randint(25, 50),
-                        size=int(size),
-                        particle_type="fire",
-                    )
-                )
+                kind, jitter, life = "fire", 6, rng.randint(22, 44)
+                particle_color = rng.choice(Config.COLOR_FIRE)
             elif particle_type == "smoke":
-                smoke_color = rng.choice(Config.COLOR_SMOKE)
-                self.particles.append(
-                    Particle(
-                        position[0] + rng.uniform(-8, 8),
-                        position[1] + rng.uniform(-8, 8),
-                        smoke_color,
-                        vx * 0.5,
-                        vy * 0.5,
-                        rng.randint(40, 80),
-                        size=int(size),
-                        particle_type="smoke",
-                    )
-                )
+                kind, jitter, life = "smoke", 10, rng.randint(45, 85)
+                particle_color = rng.choice(Config.COLOR_SMOKE)
+                vx *= 0.6
+                vy *= 0.6
             elif particle_type == "sparks":
-                spark_color = rng.choice(Config.COLOR_SPARK)
-                self.particles.append(
-                    Particle(
-                        position[0],
-                        position[1],
-                        spark_color,
-                        vx,
-                        vy,
-                        rng.randint(15, 35),
-                        size=int(size),
-                        particle_type="spark",
-                    )
-                )
+                kind, jitter, life = "spark", 0, rng.randint(12, 26)
+                particle_color = rng.choice(Config.COLOR_SPARK)
+            elif particle_type == "debris":
+                kind, jitter, life = "debris", 4, rng.randint(30, 60)
+                particle_color = darken(color, rng.randint(0, 50))
             else:
-                self.particles.append(
-                    Particle(
-                        position[0] + rng.uniform(-3, 3),
-                        position[1] + rng.uniform(-3, 3),
-                        color,
-                        vx,
-                        vy,
-                        rng.randint(20, 40),
-                        size=int(size),
-                        particle_type="normal",
-                    )
+                kind, jitter, life = "normal", 3, rng.randint(20, 40)
+                particle_color = color
+            self.particles.append(
+                Particle(
+                    position[0] + rng.uniform(-jitter, jitter),
+                    position[1] + rng.uniform(-jitter, jitter),
+                    particle_color,
+                    vx,
+                    vy,
+                    life,
+                    size=int(size),
+                    particle_type=kind,
                 )
+            )
 
     def _create_explosion(self, position) -> None:
-        """Vollständige Explosion mit Feuer, Rauch und Funken"""
+        """Vollständige Explosion mit Blitz, Druckwelle, Feuer, Rauch und Trümmern."""
+        x, y = position
+        self._add_effect("flash", x, y, 96, (255, 184, 90), 16)
+        self._add_effect("ring", x, y, 78, (255, 150, 70), 22)
         self._create_particles(position, Config.COLOR_FIRE[0], 15, "explosion")
         self._create_particles(position, Config.COLOR_SMOKE[0], 10, "smoke")
         self._create_particles(position, Config.COLOR_SPARK[0], 12, "sparks")
+        self._create_particles(position, (70, 70, 76), 6, "debris")
+        self._add_decal("scorch", x, y, (34, self._visual_rng.randrange(4)))
 
     def _create_small_explosion(self, position) -> None:
-        """Kleinere Explosion für Wand-Zerstörung"""
-        self._create_particles(position, Config.COLOR_BRICK, 8, "explosion")
-        self._create_particles(position, Config.COLOR_SMOKE[0], 5, "smoke")
+        """Kleinere Explosion für Treffer."""
+        x, y = position
+        self._add_effect("flash", x, y, 38, (255, 170, 80), 9)
+        self._create_particles(position, Config.COLOR_BRICK, 6, "explosion")
+        self._create_particles(position, Config.COLOR_SMOKE[0], 4, "smoke")
+
+    def _create_wall_debris(self, wall) -> None:
+        """Ziegel zerbirst: Staub, Brocken und bleibender Schutt."""
+        x, y = wall.rect.center
+        brick_color = wall_palette(self.selected_map)[0]
+        self._add_effect("flash", x, y, 42, (255, 190, 120), 8)
+        self._create_particles((x, y), brick_color, 7, "debris")
+        self._create_particles((x, y), Config.COLOR_SMOKE[0], 5, "smoke")
+        self._add_decal("rubble", x, y, (brick_color, self._visual_rng.randrange(6)))
 
     def draw(self) -> None:
         """Zeichnet das Spiel"""
@@ -5697,6 +6690,22 @@ class GameManager:
             self._fit_font_cache.popitem(last=False)
         return chosen
 
+    def _ellipsize(self, text, font, max_width):
+        """Kuerzt Text mit Auslassungszeichen, falls er nicht in die Breite passt."""
+        if font.size(text)[0] <= max_width:
+            return text
+        key = (text, id(font), int(max_width))
+        cached = self._ellipsis_cache.get(key)
+        if cached is None:
+            cached = text
+            while len(cached) > 1 and font.size(cached + "…")[0] > max_width:
+                cached = cached[:-1]
+            cached = cached.rstrip() + "…"
+            self._ellipsis_cache[key] = cached
+            if len(self._ellipsis_cache) > 128:
+                self._ellipsis_cache.popitem(last=False)
+        return cached
+
     def _draw_text_in_rect(
         self,
         text,
@@ -5712,6 +6721,7 @@ class GameManager:
         """Zeichnet Text skaliert, gecacht und kollisionsfrei im Zielrechteck."""
         rect = pygame.Rect(rect)
         font = self._fit_font(text, rect.width, rect.height, font_size, bold, min_size)
+        text = self._ellipsize(str(text), font, rect.width)
         rendered = self._render_text(text, font, color)
         if align == "left":
             x = rect.x
@@ -5733,45 +6743,118 @@ class GameManager:
         self.screen.blit(rendered, (x, y))
         return rendered.get_rect(topleft=(x, y))
 
+    # ------------------------------------------------------------------
+    # Menue-Hintergrund, Panels und Karten
+    # ------------------------------------------------------------------
+    MENU_PATH_CENTER = (800, 640)
+    MENU_PATH_RADII = (560, 380)
+
+    def _menu_scene(self):
+        """Abgedunkelte Arena als Kulisse fuer die Menues (einmal gerendert)."""
+        scene = self._menu_background_cache.get("scene")
+        if scene is None:
+            scene = pygame.Surface((Config.WIDTH, Config.HEIGHT)).convert()
+            self.background.draw(scene, "classic")
+            cx, cy = self.MENU_PATH_CENTER
+            rx, ry = self.MENU_PATH_RADII
+            walls = [
+                wall
+                for wall in MapGenerator("classic", seed=11).generate()
+                if abs(
+                    ((wall.rect.centerx - cx) / rx) ** 2
+                    + ((wall.rect.centery - cy) / ry) ** 2
+                    - 1
+                )
+                > 0.3
+            ]
+            render_walls(scene, walls, "classic")
+            scene.fill((150, 154, 176), special_flags=pygame.BLEND_RGB_MULT)
+            self._menu_background_cache.clear()
+            self._menu_background_cache["scene"] = scene
+        return scene
+
     def _draw_gradient_background(
         self, tick, base=(8, 12, 26), accent=(28, 36, 70)
     ) -> None:
-        """Gecachter Verlauf mit wenigen animierten Orientierungspunkten."""
-        key = (tuple(base), tuple(accent))
-        background = self._menu_background_cache.get(key)
-        if background is None:
-            background = pygame.Surface((Config.WIDTH, Config.HEIGHT)).convert()
-            for y in range(Config.HEIGHT):
-                ratio = y / max(1, Config.HEIGHT - 1)
-                color = tuple(
-                    int(base[index] * (1 - ratio) + accent[index] * ratio)
-                    for index in range(3)
+        """Lebendiger Menuehintergrund: Arena mit patrouillierenden Panzern."""
+        self.screen.blit(self._menu_scene(), (0, 0))
+        cx, cy = self.MENU_PATH_CENTER
+        rx, ry = self.MENU_PATH_RADII
+        demo = (
+            ("player", Config.COLOR_P1, 0.0),
+            ("gunner", (225, 58, 48), 1.6),
+            ("scout", (245, 150, 45), 3.1),
+            ("brute", (170, 74, 44), 4.6),
+        )
+        positions = []
+        for style, color, phase in demo:
+            angle = tick * 0.16 + phase
+            positions.append(
+                (
+                    style,
+                    color,
+                    cx + math.cos(angle) * rx,
+                    cy + math.sin(angle) * ry,
+                    math.degrees(
+                        math.atan2(math.cos(angle) * ry, -math.sin(angle) * rx)
+                    ),
                 )
-                pygame.draw.line(background, color, (0, y), (Config.WIDTH, y))
-            # Nur die aktuell verwendete Menuevariante im RAM halten.
-            self._menu_background_cache.clear()
-            self._menu_background_cache[key] = background
-        self.screen.blit(background, (0, 0))
+            )
+        for index, (style, color, x, y, heading) in enumerate(positions):
+            target = positions[(index + 1) % len(positions)]
+            aim = math.degrees(math.atan2(target[3] - y, target[2] - x))
+            add_glow(self.screen, x, y + 4, 44, color, 0.14)
+            draw_tank_sprite(
+                self.screen, style, color, (x, y), heading, aim, int(tick * 14) % 4
+            )
+        self.screen.blit(_world_vignette(), (0, 0))
 
-        for index in range(30):
-            px = (int(tick * (8 + index % 4)) + index * 151) % Config.WIDTH
-            py = (index * 97) % Config.HEIGHT
-            color = (70, 85, 145) if index % 3 else (115, 105, 55)
-            pygame.draw.circle(self.screen, color, (px, py), 2)
+    def _draw_menu_panel(self, rect, border=(110, 126, 205), radius=20) -> None:
+        """Glas-Panel mit weichem Leuchtrand fuer Menues und Overlays."""
+        rect = pygame.Rect(rect)
+        add_glow(
+            self.screen, rect.centerx, rect.top + 10, rect.width // 2, border, 0.12
+        )
+        panel = _cached_gradient(
+            rect.width, rect.height, (24, 30, 58), (10, 12, 26), radius, 236
+        )
+        self.screen.blit(panel, rect.topleft)
+        pygame.draw.rect(self.screen, border, rect, 3, border_radius=radius)
+        pygame.draw.line(
+            self.screen,
+            lighten(border, 60),
+            (rect.x + radius, rect.y + 4),
+            (rect.right - radius, rect.y + 4),
+        )
 
     def _draw_card_button(
         self, rect, title, subtitle, key, color, selected=False, hovered=False
     ) -> None:
         """Einheitlicher, großer Button für Maus, Touch und Tastatur-Fokus."""
         rect = pygame.Rect(rect)
-        bg = (36, 41, 66) if hovered else (24, 29, 50)
         if selected:
-            bg = (48, 45, 32)
-        pygame.draw.rect(self.screen, bg, rect, border_radius=14)
+            add_glow(
+                self.screen, rect.centerx, rect.centery, rect.width // 2, color, 0.16
+            )
+            top, bottom = mix((40, 38, 30), color, 0.18), (18, 18, 24)
+        elif hovered:
+            top, bottom = (44, 50, 80), (20, 24, 42)
+        else:
+            top, bottom = (30, 36, 62), (14, 17, 32)
+        self.screen.blit(
+            _cached_gradient(rect.width, rect.height, top, bottom, 14, 245), rect
+        )
         border = color if (selected or hovered) else (82, 91, 132)
         pygame.draw.rect(
-            self.screen, border, rect, 4 if selected else 2, border_radius=14
+            self.screen, border, rect, 3 if selected else 2, border_radius=14
         )
+        if selected:
+            pygame.draw.line(
+                self.screen,
+                lighten(color, 80),
+                (rect.x + 16, rect.y + 3),
+                (rect.right - 16, rect.y + 3),
+            )
 
         key_rect = pygame.Rect(rect.x + 16, rect.y + 15, 54, rect.height - 30)
         pygame.draw.rect(self.screen, (9, 12, 24), key_rect, border_radius=10)
@@ -5790,16 +6873,17 @@ class GameManager:
         subtitle_y = rect.y + (39 if compact else 47)
         self._draw_text_in_rect(
             title,
-            (rect.x + 86, title_y, rect.width - 110, 30 if compact else 32),
+            (rect.x + 86, title_y, rect.width - 104, 30 if compact else 32),
             font_size=28 if compact else 31,
             color=(255, 255, 255),
             bold=True,
             align="left",
             shadow=True,
+            min_size=14,
         )
         self._draw_text_in_rect(
             subtitle,
-            (rect.x + 86, subtitle_y, rect.width - 110, 20 if compact else 24),
+            (rect.x + 86, subtitle_y, rect.width - 104, 20 if compact else 24),
             font_size=19 if compact else 22,
             color=(196, 203, 230),
             align="left",
@@ -5808,52 +6892,41 @@ class GameManager:
         )
 
     def _map_preview_surface(self, map_key, width, height):
-        """Rendert eine echte Mini-Map aus dem Generator statt einer Fake-Vorschau."""
+        """Echte, verkleinerte Karte mit Boden, Waenden und Startmarkern."""
         cache_key = (map_key, width, height)
         if cache_key in self._map_preview_cache:
             return self._map_preview_cache[cache_key]
 
-        theme = BackgroundRenderer.THEMES.get(
-            map_key, BackgroundRenderer.THEMES["classic"]
-        )
-        surf = pygame.Surface((width, height))
-        surf.fill(theme["tile"])
-        for x in range(0, width, max(1, width // 16)):
-            pygame.draw.line(surf, theme["line"], (x, 0), (x, height), 1)
-        for y in range(0, height, max(1, height // 12)):
-            pygame.draw.line(surf, theme["line"], (0, y), (width, y), 1)
+        full = pygame.Surface((Config.WIDTH, Config.HEIGHT)).convert()
+        self.background.draw(full, map_key)
+        render_walls(full, MapGenerator(map_key, seed=7).generate(), map_key)
+        surf = pygame.transform.smoothscale(full, (width, height))
 
-        walls = MapGenerator(map_key, seed=7).generate()
         scale_x = width / Config.WIDTH
         scale_y = height / Config.HEIGHT
-        for wall in walls:
-            rect = pygame.Rect(
-                int(wall.rect.x * scale_x),
-                int(wall.rect.y * scale_y),
-                max(1, int(wall.rect.width * scale_x)),
-                max(1, int(wall.rect.height * scale_y)),
-            )
-            color = (
-                (174, 182, 194) if wall.wall_type == WallType.STEEL else (176, 104, 52)
-            )
-            pygame.draw.rect(surf, color, rect)
-
-        # Spawn-/Basis-Lesbarkeit in der Vorschau.
         for sx, sy, color in [
             (90, 90, Config.COLOR_P1),
             (Config.WIDTH - 90, 90, (255, 110, 90)),
             (90, Config.HEIGHT - 90, Config.COLOR_P2),
             (Config.WIDTH - 90, Config.HEIGHT - 90, (255, 110, 90)),
         ]:
-            pygame.draw.circle(surf, color, (int(sx * scale_x), int(sy * scale_y)), 5)
-        pygame.draw.circle(
-            surf,
-            Config.COLOR_EAGLE,
-            (int((Config.WIDTH // 2) * scale_x), int((Config.HEIGHT - 125) * scale_y)),
-            6,
+            point = (int(sx * scale_x), int(sy * scale_y))
+            add_glow(surf, *point, 12, color, 0.6)
+            pygame.draw.circle(surf, color, point, 4)
+        # Adlerbasis (Horde/Missionen) zur Orientierung.
+        eagle_point = (
+            int((Config.WIDTH // 2) * scale_x),
+            int((Config.HEIGHT - 125) * scale_y),
+        )
+        add_glow(surf, *eagle_point, 14, Config.COLOR_EAGLE, 0.6)
+        pygame.draw.circle(surf, Config.COLOR_EAGLE, eagle_point, 5)
+        theme = BackgroundRenderer.THEMES.get(
+            map_key, BackgroundRenderer.THEMES["classic"]
         )
         pygame.draw.rect(surf, theme["accent"], surf.get_rect(), 3, border_radius=6)
 
+        if len(self._map_preview_cache) > 16:
+            self._map_preview_cache.clear()
         self._map_preview_cache[cache_key] = surf
         return surf
 
@@ -5964,19 +7037,24 @@ class GameManager:
 
     def _overlay_layout(self, buttons=None):
         buttons = buttons if buttons is not None else self._overlay_buttons_for_state()
-        box_width = 660
-        box_height = 540 if buttons else 340
+        has_stats = self.game_state in (GameState.GAME_OVER, GameState.VICTORY)
+        box_width = 700
+        if not buttons:
+            box_height = 340
+        elif has_stats:
+            box_height = 640
+        else:
+            box_height = 520
         box_x = Config.WIDTH // 2 - box_width // 2
         box_y = Config.HEIGHT // 2 - box_height // 2
-        button_rects = []
         btn_width = 440
         btn_height = 58
         btn_x = Config.WIDTH // 2 - btn_width // 2
-        btn_y = box_y + 220
-        for i in range(len(buttons)):
-            button_rects.append(
-                pygame.Rect(btn_x, btn_y + i * 72, btn_width, btn_height)
-            )
+        btn_y = box_y + (336 if has_stats else 196)
+        button_rects = [
+            pygame.Rect(btn_x, btn_y + i * 72, btn_width, btn_height)
+            for i in range(len(buttons))
+        ]
         return pygame.Rect(box_x, box_y, box_width, box_height), button_rects
 
     def _activate_overlay_button(self, index: int) -> None:
@@ -6089,42 +7167,65 @@ class GameManager:
                 self.selected_map = map_key
                 return
 
+    def _title_surface(self, text, size):
+        """Metallisch verlaufender Titel mit dunkler Kontur (gecacht)."""
+        key = (text, size)
+        cached = self._title_cache.get(key)
+        if cached is not None:
+            return cached
+        font = self._get_font(size, True)
+        base = font.render(text, True, (255, 255, 255))
+        width, height = base.get_size()
+        tinted = _cached_gradient(width, height, (255, 240, 150), (255, 138, 36)).copy()
+        tinted.blit(base, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        outline = font.render(text, True, (48, 26, 8))
+        result = pygame.Surface((width + 10, height + 12), pygame.SRCALPHA)
+        for dx, dy in (
+            (0, 0),
+            (5, 0),
+            (10, 0),
+            (0, 5),
+            (10, 5),
+            (0, 10),
+            (5, 10),
+            (10, 10),
+        ):
+            result.blit(outline, (dx, dy + 1))
+        result.blit(tinted, (5, 5))
+        self._title_cache[key] = result
+        return result
+
     def _draw_main_menu(self) -> None:
         """Hauptmenü nach UI-Best-Practices: klare Hierarchie, großer Fokus, keine Textüberlappung."""
         tick = pygame.time.get_ticks() / 1000
         mouse_pos = pygame.mouse.get_pos()
         panel_rect, buttons_rects, coop_rect, difficulty_rect = self._main_menu_layout()
         self._draw_gradient_background(tick)
+        self._draw_menu_panel(panel_rect)
 
-        glow = cached_fill_sprite(
-            panel_rect.width + 44,
-            panel_rect.height + 44,
-            (85, 105, 210, 55),
-            24,
+        title = self._title_surface("PYTANK", 92)
+        title_rect = title.get_rect(center=(panel_rect.centerx, panel_rect.y + 80))
+        add_glow(
+            self.screen,
+            title_rect.centerx,
+            title_rect.centery,
+            200,
+            (255, 170, 60),
+            0.16 + 0.05 * math.sin(tick * 2),
         )
-        self.screen.blit(glow, (panel_rect.x - 22, panel_rect.y - 22))
-        pygame.draw.rect(self.screen, (16, 20, 38), panel_rect, border_radius=18)
-        pygame.draw.rect(self.screen, (110, 126, 205), panel_rect, 3, border_radius=18)
-
+        self.screen.blit(title, title_rect)
         self._draw_text_in_rect(
-            "PYTANK",
-            (panel_rect.x + 40, panel_rect.y + 34, panel_rect.width - 80, 90),
-            font_size=104,
-            color=(255, 220, 45),
-            bold=True,
-        )
-        self._draw_text_in_rect(
-            "Tank Battle Arena",
-            (panel_rect.x + 40, panel_rect.y + 124, panel_rect.width - 80, 36),
-            font_size=34,
+            f"TANK BATTLE ARENA  •  v{VERSION}",
+            (panel_rect.x + 40, panel_rect.y + 136, panel_rect.width - 80, 30),
+            font_size=24,
             color=(178, 188, 232),
             bold=True,
             shadow=False,
         )
         self._draw_text_in_rect(
             "Spielmodus wählen",
-            (panel_rect.x + 40, panel_rect.y + 174, panel_rect.width - 80, 32),
-            font_size=29,
+            (panel_rect.x + 40, panel_rect.y + 170, panel_rect.width - 80, 30),
+            font_size=26,
             color=(235, 238, 255),
             bold=True,
             shadow=False,
@@ -6137,7 +7238,12 @@ class GameManager:
                 "1",
                 (70, 240, 120),
             ),
-            ("Horde", "Wellen überleben - solo oder gemeinsam", "2", (255, 176, 55)),
+            (
+                "Horde",
+                "Zehn Wellen überleben - solo oder gemeinsam",
+                "2",
+                (255, 176, 55),
+            ),
             (
                 "Missionen",
                 "3 Comic-Tutorial-Quests mit eigenen Maps",
@@ -6145,11 +7251,11 @@ class GameManager:
                 (75, 205, 255),
             ),
         ]
-        for i, (title, subtitle, key, color) in enumerate(mode_buttons):
+        for i, (title_text, subtitle, key, color) in enumerate(mode_buttons):
             rect = buttons_rects[i]
             self._draw_card_button(
                 rect,
-                title,
+                title_text,
                 subtitle,
                 key,
                 color,
@@ -6184,7 +7290,7 @@ class GameManager:
         )
 
         hint_rect = pygame.Rect(
-            panel_rect.x + 50, panel_rect.bottom - 76, panel_rect.width - 100, 46
+            panel_rect.x + 50, panel_rect.bottom - 70, panel_rect.width - 100, 40
         )
         self._draw_text_in_rect(
             "↑/↓ oder W/S: Modus  •  C: Co-op  •  D: KI-Stufe  •  Enter: Auswahl",
@@ -6195,7 +7301,9 @@ class GameManager:
         )
 
         footer_font = self._get_font(20)
-        footer = self._render_text("F11 / F = Vollbild", footer_font, (152, 162, 198))
+        footer = self._render_text(
+            "F11 / F = Vollbild  •  ESC = Beenden", footer_font, (182, 190, 222)
+        )
         self.screen.blit(
             footer,
             (Config.WIDTH // 2 - footer.get_width() // 2, panel_rect.bottom + 22),
@@ -6211,15 +7319,7 @@ class GameManager:
         panel_rect = pygame.Rect(box_x, box_y, box_width, box_height)
         self._draw_gradient_background(tick, base=(7, 10, 25), accent=(24, 42, 76))
 
-        glow = cached_fill_sprite(
-            box_width + 44,
-            box_height + 44,
-            (90, 115, 230, 55),
-            24,
-        )
-        self.screen.blit(glow, (box_x - 22, box_y - 22))
-        pygame.draw.rect(self.screen, (15, 18, 34), panel_rect, border_radius=18)
-        pygame.draw.rect(self.screen, (105, 125, 205), panel_rect, 3, border_radius=18)
+        self._draw_menu_panel(panel_rect, (105, 125, 205))
 
         title = (
             "MISSION AUSWÄHLEN"
@@ -6257,7 +7357,7 @@ class GameManager:
         pygame.draw.rect(self.screen, (74, 88, 140), preview_panel, 2, border_radius=14)
         self._draw_text_in_rect(
             "Taktische Vorschau",
-            (preview_panel.x + 18, preview_panel.y + 14, preview_panel.width - 36, 28),
+            (preview_panel.x + 18, preview_panel.y + 6, preview_panel.width - 36, 24),
             font_size=24,
             color=(180, 190, 235),
             bold=True,
@@ -6354,20 +7454,31 @@ class GameManager:
             (Config.WIDTH // 2 - footer.get_width() // 2, box_y + box_height + 24),
         )
 
+        # Vorschauen vorwaermen (eine pro Frame), damit Hovern nicht ruckelt.
+        for map_key in self._selectable_map_keys():
+            if (
+                map_key,
+                preview_rect.width,
+                preview_rect.height,
+            ) not in self._map_preview_cache:
+                self._map_preview_surface(
+                    map_key, preview_rect.width, preview_rect.height
+                )
+                break
+
     def _draw_game(self) -> None:
         """Zeichnet Gameplay (Welt auf Zwischenfläche, damit Screen-Shake wirkt)"""
         world = self.world_surface
 
-        # Boden und Waende sind fast immer statisch und werden nur nach einer
-        # zerstoerten Wand neu gerendert.
+        # Boden, Decals und Waende sind fast immer statisch. Nach einer
+        # zerstoerten Wand wird nur neu zusammengesetzt; der Boden selbst ist
+        # pro Karte gecacht.
         if self._world_base_dirty:
-            self.background.draw(self._world_base_surface, self.selected_map)
-            for wall in self.walls:
-                wall.draw(self._world_base_surface)
-            self._world_base_dirty = False
+            self._rebuild_world_base()
+        for tank in [p for p in self.players if p.alive] + self.enemies:
+            self._update_tracks(tank)
         world.blit(self._world_base_surface, (0, 0))
 
-        # Draw Eagle
         if self.eagle:
             self.eagle.draw_adler(world)
 
@@ -6375,45 +7486,110 @@ class GameManager:
         if self.wave_manager:
             self._draw_spawn_markers(world, self.wave_manager.pending_spawns)
 
-        # Draw Players; eliminierte Co-op-Spieler bleiben nur im HUD sichtbar.
-        for player in self.players:
-            if player.alive:
-                player.draw(world)
-
-        # Draw Enemies
-        for e in self.enemies:
-            e.draw(world)
-            e.draw_health_bar(world)
-
-        # Draw Powerups
         for powerup in self.powerups:
             powerup.draw(world)
 
-        # Draw Bullets
-        for b in self.bullets:
-            b.draw_with_trail(world)
-
-        # Draw Particles
+        # Eliminierte Co-op-Spieler bleiben nur im HUD sichtbar.
+        for player in self.players:
+            if player.alive:
+                player.draw_tank(world)
+        for enemy in self.enemies:
+            enemy.draw(world)
+        for bullet in self.bullets:
+            bullet.draw_with_trail(world)
         for particle in self.particles:
             particle.draw(world)
+        for effect in self.effects:
+            effect.draw(world)
 
-        # Welt mit Shake-Versatz auf den Bildschirm bringen
+        # Lebensleisten und Popups liegen ueber allen Effekten.
+        for player in self.players:
+            if player.alive:
+                player.draw_health_bar(world)
+        for enemy in self.enemies:
+            enemy.draw_health_bar(world)
+        for popup in self.popups:
+            popup.draw(world)
+
         if self.screen_shake > 0:
             magnitude = min(12, self.screen_shake)
             offset = (
                 self._visual_rng.randint(-magnitude, magnitude),
                 self._visual_rng.randint(-magnitude, magnitude),
             )
+            self.screen.fill((6, 8, 14))
         else:
             offset = (0, 0)
         self.screen.blit(world, offset)
 
-        # Draw UI
-        self._draw_ui()
         self._draw_low_hp_warning()
+        self._compose_hud()
+        self._draw_announcement()
 
-        if self.game_mode == GameMode.MISSIONS and self.mission_intro_frames > 0:
+        if (
+            self.game_mode == GameMode.MISSIONS
+            and self.mission_intro_frames > 0
+            and self.game_state == GameState.PLAYING
+        ):
             self._draw_mission_story_panel()
+
+    def _compose_hud(self) -> None:
+        """Zeichnet das HUD auf eine eigene Ebene und blendet Panels aus,
+        unter denen gerade ein Panzer oder Powerup steht."""
+        hud = self._hud_layer
+        hud.fill((0, 0, 0, 0))
+        screen = self.screen
+        self.screen = hud
+        self._hud_regions = []
+        try:
+            self._draw_ui()
+        finally:
+            self.screen = screen
+            regions, self._hud_regions = self._hud_regions, None
+        occupants = [player.rect for player in self.players if player.alive]
+        occupants.extend(enemy.rect for enemy in self.enemies)
+        occupants.extend(powerup.hitbox for powerup in self.powerups)
+        for region in regions:
+            covered = region.collidelist(occupants) != -1
+            hud.set_alpha(80 if covered else None)
+            screen.blit(hud, region.topleft, area=region)
+        hud.set_alpha(None)
+
+    def _announce(self, title, subtitle, color, frames=150) -> None:
+        """Grosse, kurzlebige Einblendung (Welle, Boss, Missionsstart)."""
+        self.announcement = (title, subtitle, color)
+        self.announcement_frames = frames
+        self._announcement_total = frames
+
+    def _draw_announcement(self) -> None:
+        if not self.announcement or self.announcement_frames <= 0:
+            return
+        title, subtitle, color = self.announcement
+        total = max(1, getattr(self, "_announcement_total", 150))
+        progress = 1 - self.announcement_frames / total
+        alpha = min(1.0, progress * 6, self.announcement_frames / 35)
+        center_y = 250
+        add_glow(
+            self.screen,
+            Config.WIDTH // 2,
+            center_y,
+            260,
+            color,
+            0.22 * alpha,
+        )
+        title_surface = self._title_surface(title, 72)
+        subtitle_font = self._get_font(28, True)
+        subtitle_surface = self._render_text(subtitle, subtitle_font, (235, 238, 255))
+        slide = int((1 - min(1.0, progress * 5)) * 80)
+        for surface, y in (
+            (title_surface, center_y - 18),
+            (subtitle_surface, center_y + 42),
+        ):
+            surface.set_alpha(int(255 * alpha))
+            self.screen.blit(
+                surface, surface.get_rect(center=(Config.WIDTH // 2 + slide, y))
+            )
+            surface.set_alpha(None)
 
     def _draw_mission_story_panel(self) -> None:
         """Comic-artige Textbox für Missionsbriefings (Text, kein Ton)."""
@@ -6488,18 +7664,28 @@ class GameManager:
             radius,
         )
         self.screen.blit(panel, rect.topleft)
+        regions = getattr(self, "_hud_regions", None)
+        if regions is not None:
+            regions.append(rect.inflate(4, 4))
 
     def _draw_meter(self, rect, ratio, color, back=(24, 28, 43), label=None) -> None:
-        """Kompakter Progress-/Health-Balken mit optionalem Label."""
+        """Kompakter Progress-/Health-Balken; Labels nur bei ausreichender Hoehe."""
         rect = pygame.Rect(rect)
         ratio = max(0.0, min(1.0, ratio))
-        pygame.draw.rect(self.screen, back, rect, border_radius=5)
+        radius = min(5, rect.height // 2)
+        pygame.draw.rect(self.screen, back, rect, border_radius=radius)
         fill_rect = pygame.Rect(rect.x, rect.y, int(rect.width * ratio), rect.height)
         if fill_rect.width > 0:
-            pygame.draw.rect(self.screen, color, fill_rect, border_radius=5)
-        pygame.draw.rect(self.screen, (96, 108, 150), rect, 1, border_radius=5)
-        if label:
-            font = self._get_font(17, True)
+            pygame.draw.rect(self.screen, color, fill_rect, border_radius=radius)
+            pygame.draw.line(
+                self.screen,
+                lighten(color, 80),
+                (fill_rect.x + radius, fill_rect.y + 1),
+                (fill_rect.right - radius, fill_rect.y + 1),
+            )
+        pygame.draw.rect(self.screen, (96, 108, 150), rect, 1, border_radius=radius)
+        if label and rect.height >= 16:
+            font = self._get_font(15, True)
             rendered = self._render_text(label, font, (236, 239, 255))
             self.screen.blit(
                 rendered,
@@ -6520,115 +7706,206 @@ class GameManager:
             cy = int(ps["y"]) + (gs - 10) // 2
             progress = 1.0 - (ps["timer"] / max(1, ps["max_timer"]))
             pulse = 0.5 + 0.5 * math.sin(tick * 14)
+            add_glow(surface, cx, cy, 46, (255, 60, 50), 0.2 + 0.25 * progress)
             outer = int(gs * 1.1)
             cur_r = max(6, int(outer * (1.0 - progress) + 6))
-            alpha = max(64, (int(70 + 130 * pulse) // 16) * 16)
-            outer_ring = cached_ring_sprite(cur_r, (255, 60, 60), alpha, 3)
-            inner_ring = cached_ring_sprite(
-                max(2, cur_r - 7),
-                (255, 210, 80),
-                max(32, (int(50 + 60 * pulse) // 16) * 16),
-                1,
-            )
+            cur_r -= cur_r % 3
+            ring = _additive_ring(cur_r, (255, 70, 60), _quantize(0.5 + 0.5 * pulse, 8))
             surface.blit(
-                outer_ring,
-                (cx - outer_ring.get_width() // 2, cy - outer_ring.get_height() // 2),
+                ring,
+                ring.get_rect(center=(cx, cy)),
+                special_flags=pygame.BLEND_RGB_ADD,
             )
-            surface.blit(
-                inner_ring,
-                (cx - inner_ring.get_width() // 2, cy - inner_ring.get_height() // 2),
-            )
-            arm = cur_r + 5
-            marker_color = (255, 90, 90)
-            pygame.draw.line(
-                surface, marker_color, (cx - arm, cy), (cx - arm + 7, cy), 2
-            )
-            pygame.draw.line(
-                surface, marker_color, (cx + arm - 7, cy), (cx + arm, cy), 2
-            )
-            pygame.draw.line(
-                surface, marker_color, (cx, cy - arm), (cx, cy - arm + 7), 2
-            )
-            pygame.draw.line(
-                surface, marker_color, (cx, cy + arm - 7), (cx, cy + arm), 2
-            )
+            arm = cur_r + 6
+            marker_color = (255, 120, 100)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                pygame.draw.line(
+                    surface,
+                    marker_color,
+                    (cx + dx * arm, cy + dy * arm),
+                    (cx + dx * (arm - 8), cy + dy * (arm - 8)),
+                    2,
+                )
 
     def _draw_low_hp_warning(self) -> None:
-        """Pulsierender roter Rahmen, wenn ein lebender Spieler kurz vor dem Lebensverlust steht."""
+        """Pulsierender roter Randschleier bei kritischer Panzerung."""
         if not any(
             p.health > 0 and p.health <= 2 and p.lives > 0 for p in self.players
         ):
             return
         tick = pygame.time.get_ticks() / 1000
         pulse = 0.5 + 0.5 * math.sin(tick * 6)
-        alpha = int(45 + 70 * pulse)
-        self._low_hp_horizontal.set_alpha(alpha)
-        self._low_hp_vertical.set_alpha(alpha)
-        self.screen.blit(self._low_hp_horizontal, (0, 0))
-        self.screen.blit(
-            self._low_hp_horizontal,
-            (0, Config.HEIGHT - self._low_hp_horizontal.get_height()),
+        overlay = _danger_vignette()
+        overlay.set_alpha(int(110 + 120 * pulse))
+        self.screen.blit(overlay, (0, 0))
+        overlay.set_alpha(None)
+
+    def _draw_status_chips(self, chips, x, y, max_width) -> None:
+        """Kompakte Status-Chips; was nicht passt, wird weggelassen statt zu ueberlaufen."""
+        font = self._get_font(14, True)
+        cursor = x
+        for text, color in chips:
+            rendered = self._render_text(text, font, color)
+            width = rendered.get_width() + 14
+            if cursor + width > x + max_width:
+                break
+            chip = pygame.Rect(cursor, y, width, 18)
+            pygame.draw.rect(self.screen, (10, 14, 26), chip, border_radius=9)
+            pygame.draw.rect(self.screen, darken(color, 40), chip, 1, border_radius=9)
+            self.screen.blit(rendered, (chip.x + 7, chip.y + 1))
+            cursor += width + 6
+
+    def _draw_player_card(self, card, player) -> None:
+        pygame.draw.rect(self.screen, (13, 17, 31), card, border_radius=11)
+        pygame.draw.rect(
+            self.screen,
+            player.color if player.alive else (80, 84, 100),
+            card,
+            2,
+            border_radius=11,
         )
-        self.screen.blit(self._low_hp_vertical, (0, 0))
-        self.screen.blit(
-            self._low_hp_vertical,
-            (Config.WIDTH - self._low_hp_vertical.get_width(), 0),
+        badge_center = (card.x + 26, card.y + 26)
+        pygame.draw.circle(self.screen, darken(player.color, 120), badge_center, 17)
+        pygame.draw.circle(self.screen, player.color, badge_center, 17, 2)
+        self._draw_text_in_rect(
+            f"P{player.player_id}",
+            (badge_center[0] - 14, badge_center[1] - 11, 28, 22),
+            font_size=19,
+            color=lighten(player.color, 40),
+            bold=True,
+            shadow=False,
+        )
+        self._draw_text_in_rect(
+            player.display_name,
+            (card.x + 52, card.y + 7, 118, 20),
+            font_size=18,
+            color=(236, 239, 255),
+            bold=True,
+            align="left",
+            shadow=False,
+        )
+        self._draw_text_in_rect(
+            f"{player.score:05d}",
+            (card.right - 106, card.y + 6, 94, 22),
+            font_size=21,
+            color=(255, 225, 110),
+            bold=True,
+            align="right",
+            shadow=False,
         )
 
+        hp_ratio = max(0.0, player.health / max(1, Config.MAX_LIVES * 2))
+        hp_color = (
+            (90, 235, 120)
+            if hp_ratio > 0.5
+            else (255, 200, 70)
+            if hp_ratio > 0.25
+            else (255, 80, 80)
+        )
+        bar = pygame.Rect(card.x + 52, card.y + 32, 138, 11)
+        self._draw_meter(bar, hp_ratio, hp_color)
+        for index in range(1, Config.MAX_LIVES * 2):
+            x = bar.x + bar.width * index // (Config.MAX_LIVES * 2)
+            pygame.draw.line(
+                self.screen, (13, 17, 31), (x, bar.y + 1), (x, bar.bottom - 2)
+            )
+
+        # Leben als kleine Panzer-Silhouetten.
+        for index in range(Config.MAX_LIVES):
+            icon = pygame.Rect(card.x + 202 + index * 30, card.y + 31, 22, 14)
+            filled = index < player.lives
+            body = player.color if filled else (54, 58, 76)
+            pygame.draw.rect(self.screen, darken(body, 70), icon, border_radius=3)
+            pygame.draw.rect(self.screen, body, icon.inflate(-4, -6), border_radius=2)
+            pygame.draw.line(
+                self.screen,
+                body,
+                (icon.centerx, icon.centery),
+                (icon.right + 5, icon.centery),
+                3,
+            )
+
+        chips = []
+        if not player.alive:
+            chips.append(("K.O.", (255, 110, 110)))
+        else:
+            if player.shield_charges > 0:
+                chips.append((f"SCHILD {player.shield_charges}", (120, 235, 255)))
+            if player.double_shot_active:
+                seconds = math.ceil(player.double_shot_timer / Config.FPS)
+                chips.append((f"2x {seconds}s", (255, 205, 90)))
+            if player.invulnerable:
+                chips.append(("SCHUTZ", (255, 245, 180)))
+            if not chips:
+                chips.append(("BEREIT", (150, 162, 205)))
+        self._draw_status_chips(chips, card.x + 52, card.y + 49, card.width - 64)
+
     def _draw_ui(self) -> None:
-        """Aufgeräumtes Gameplay-HUD: klare Hierarchie, keine Emoji-/Text-Überlappungen."""
-        tick = pygame.time.get_ticks() / 1000
+        """Aufgeräumtes Gameplay-HUD: klare Hierarchie, keine Text-Überlappungen."""
         accent = Config.MAPS.get(self.selected_map, Config.MAPS["classic"]).get(
             "color", (255, 220, 60)
         )
         total_score = sum(p.score for p in self.players)
-        time_remaining = max(0, self.time_limit - (self.game_time // Config.FPS))
-        time_color = (255, 225, 90) if time_remaining > 60 else (255, 95, 95)
+        elapsed = self.game_time // Config.FPS
+        if self.time_limit:
+            time_remaining = max(0, self.time_limit - elapsed)
+            time_label = "Zeit"
+            time_value = f"{time_remaining // 60}:{time_remaining % 60:02d}"
+            time_ratio = time_remaining / max(1, self.time_limit)
+            time_color = (255, 225, 90) if time_remaining > 60 else (255, 95, 95)
+        else:
+            time_label = "Dauer"
+            time_value = f"{elapsed // 60}:{elapsed % 60:02d}"
+            time_ratio = 1.0
+            time_color = (120, 200, 255)
 
         # === ZENTRALES OBJECTIVE-RIBBON ===
-        objective_panel = pygame.Rect(Config.WIDTH // 2 - 360, 18, 720, 86)
+        objective_panel = pygame.Rect(Config.WIDTH // 2 - 360, 18, 720, 92)
         self._draw_glass_panel(
-            objective_panel, border_color=accent, fill=(7, 10, 22, 172), radius=16
+            objective_panel, border_color=accent, fill=(7, 10, 22, 176), radius=16
         )
         if self.wave_manager:
             objective = "HORDEN-VERTEIDIGUNG"
-            detail = f"Welle {self.wave_manager.current_wave}/{self.wave_manager.total_waves}   Gegner {len(self.enemies)}   {self._coop_label()}"
+            if self.wave_manager.is_boss_wave:
+                objective = "BOSSWELLE"
+            pending = self.wave_manager.enemies_to_spawn + len(
+                self.wave_manager.pending_spawns
+            )
+            detail = (
+                f"Welle {self.wave_manager.current_wave}/{self.wave_manager.total_waves}"
+                f"   •   Gegner aktiv {len(self.enemies)}   •   im Anmarsch {pending}"
+            )
             progress = self.wave_manager.current_wave / max(
                 1, self.wave_manager.total_waves
             )
-            progress_label = f"WELLE {self.wave_manager.current_wave} / {self.wave_manager.total_waves}"
         elif self.game_mode == GameMode.FFA:
             alive = len([p for p in self.players if p.alive]) + len(self.enemies)
             objective = "FREIES GEFECHT"
-            detail = (
-                f"Letztes Team gewinnt   Panzer aktiv {alive}   {self._coop_label()}"
-            )
+            detail = f"Letztes Team gewinnt   •   Panzer aktiv {alive}   •   {self._coop_label()}"
             progress = max(
                 0.0,
                 1.0
                 - len(self.enemies)
                 / max(1, Config.FFA_TOTAL_TANKS - len(self.players)),
             )
-            progress_label = "ARENA-KONTROLLE"
         else:
             mission_data = Config.MISSION_DATA.get(
                 self.selected_map, Config.MISSION_DATA["mission_1"]
             )
             total_enemies = max(1, len(mission_data["enemies"]))
             objective = mission_data["title"].upper()
-            detail = f"{mission_data['difficulty']}   Gegner übrig {len(self.enemies)}   {self._coop_label()}"
+            detail = f"{mission_data['difficulty'].capitalize()}   •   Gegner übrig {len(self.enemies)}   •   {self._coop_label()}"
             progress = max(0.0, 1.0 - len(self.enemies) / total_enemies)
-            progress_label = "MISSIONSFORTSCHRITT"
 
         self._draw_text_in_rect(
             objective,
             (
                 objective_panel.x + 24,
-                objective_panel.y + 12,
+                objective_panel.y + 10,
                 objective_panel.width - 48,
-                28,
+                30,
             ),
-            font_size=31,
+            font_size=30,
             color=(255, 255, 255),
             bold=True,
             shadow=False,
@@ -6637,181 +7914,152 @@ class GameManager:
             detail,
             (
                 objective_panel.x + 24,
-                objective_panel.y + 40,
+                objective_panel.y + 42,
                 objective_panel.width - 48,
-                24,
+                22,
             ),
-            font_size=22,
+            font_size=20,
             color=(190, 202, 242),
             shadow=False,
         )
-        self._draw_meter(
-            (
-                objective_panel.x + 24,
-                objective_panel.bottom - 22,
-                objective_panel.width - 48,
-                13,
-            ),
-            progress,
-            accent,
-            label=progress_label,
+        meter = pygame.Rect(
+            objective_panel.x + 24,
+            objective_panel.bottom - 22,
+            objective_panel.width - 110,
+            10,
+        )
+        self._draw_meter(meter, progress, accent)
+        self._draw_text_in_rect(
+            f"{round(progress * 100)}%",
+            (meter.right + 10, meter.y - 6, 62, 22),
+            font_size=18,
+            color=accent,
+            bold=True,
+            align="right",
+            shadow=False,
         )
 
-        # === LINKES PLAYER-/SCORE-PANEL ===
-        player_panel = pygame.Rect(18, 18, 294, 74 + max(1, len(self.players)) * 78)
+        # === LINKES TEAM-PANEL ===
+        player_panel = pygame.Rect(18, 18, 318, 50 + max(1, len(self.players)) * 80)
         self._draw_glass_panel(
-            player_panel, border_color=(92, 128, 210), fill=(7, 10, 22, 160), radius=14
+            player_panel, border_color=(92, 128, 210), fill=(7, 10, 22, 168), radius=14
         )
-        header_font = self._get_font(22, True)
-        squad_header = self._render_text("TEAM", header_font, (190, 202, 245))
-        self.screen.blit(squad_header, (player_panel.x + 16, player_panel.y + 12))
-        score_font = self._get_font(28, True)
-        score_rendered = self._render_text(
-            f"{total_score:05d}", score_font, (255, 225, 110)
-        )
+        header_font = self._get_font(20, True)
         self.screen.blit(
-            score_rendered,
-            (player_panel.right - score_rendered.get_width() - 16, player_panel.y + 8),
+            self._render_text("TEAM", header_font, (190, 202, 245)),
+            (player_panel.x + 16, player_panel.y + 12),
         )
-
-        card_y = player_panel.y + 46
+        self._draw_text_in_rect(
+            f"{total_score:06d}",
+            (player_panel.right - 150, player_panel.y + 8, 134, 30),
+            font_size=28,
+            color=(255, 225, 110),
+            bold=True,
+            align="right",
+            shadow=False,
+        )
+        card_y = player_panel.y + 44
         for player in self.players:
-            card = pygame.Rect(player_panel.x + 12, card_y, player_panel.width - 24, 66)
-            pygame.draw.rect(self.screen, (14, 18, 32), card, border_radius=10)
-            pygame.draw.rect(self.screen, player.color, card, 2, border_radius=10)
-            self._draw_text_in_rect(
-                f"P{player.player_id}",
-                (card.x + 12, card.y + 8, 38, 22),
-                font_size=24,
-                color=player.color,
-                bold=True,
-                shadow=False,
+            self._draw_player_card(
+                pygame.Rect(player_panel.x + 10, card_y, player_panel.width - 20, 72),
+                player,
             )
-            self._draw_text_in_rect(
-                f"Leben {player.lives}",
-                (card.x + 58, card.y + 7, 78, 20),
-                font_size=19,
-                color=(230, 234, 250),
-                align="left",
-                shadow=False,
-            )
-            self._draw_text_in_rect(
-                f"Punkte {player.score}",
-                (card.right - 112, card.y + 7, 96, 20),
-                font_size=19,
-                color=(230, 234, 250),
-                align="right",
-                shadow=False,
-            )
-            hp_ratio = max(0.0, player.health / max(1, Config.MAX_LIVES * 2))
-            self._draw_meter(
-                (card.x + 58, card.y + 34, card.width - 74, 10),
-                hp_ratio,
-                player.color,
-                label=f"LP {player.health}/{Config.MAX_LIVES * 2}",
-            )
-            status = []
-            if not player.alive:
-                status.append("Ausgeschieden - Partner spielt weiter")
-            if player.shield_charges > 0:
-                status.append(f"Schild {player.shield_charges}")
-            if player.double_shot_active:
-                blink = "AN" if int(tick * 4) % 2 == 0 else "AKTIV"
-                status.append(f"2x Schuss {blink}")
-            if player.invulnerable:
-                status.append("Unverwundbar")
-            status_text = "  |  ".join(status) if status else "Bereit"
-            self._draw_text_in_rect(
-                status_text,
-                (card.x + 58, card.y + 48, card.width - 74, 16),
-                font_size=16,
-                color=(155, 168, 210),
-                align="left",
-                shadow=False,
-            )
-            card_y += 76
+            card_y += 80
 
         # === RECHTES TAKTIK-PANEL ===
-        tactical = pygame.Rect(Config.WIDTH - 310, 18, 292, 174)
+        tactical = pygame.Rect(Config.WIDTH - 330, 18, 312, 196)
         self._draw_glass_panel(
-            tactical, border_color=accent, fill=(7, 10, 22, 160), radius=14
+            tactical, border_color=accent, fill=(7, 10, 22, 168), radius=14
         )
-        tactical_header = self._render_text("TAKTIK", header_font, (190, 202, 245))
-        self.screen.blit(tactical_header, (tactical.x + 16, tactical.y + 12))
-        row_font = self._get_font(20)
+        self.screen.blit(
+            self._render_text("TAKTIK", header_font, (190, 202, 245)),
+            (tactical.x + 16, tactical.y + 12),
+        )
+        row_font = self._get_font(17, True)
         rows = [
-            ("Karte", Config.MAPS[self.selected_map]["name"]),
-            ("Modus", self._mode_label()),
-            ("Gegner", str(len(self.enemies))),
-            ("Powerups", str(len(self.powerups))),
-            ("Zeit", f"{time_remaining}s"),
+            ("KARTE", Config.MAPS[self.selected_map]["name"]),
+            ("MODUS", self._mode_label()),
+            (
+                "KI",
+                "Story"
+                if self.game_mode == GameMode.MISSIONS
+                else Difficulty.LABELS[self.difficulty],
+            ),
+            ("GEGNER", str(len(self.enemies))),
+            (time_label.upper(), time_value),
         ]
-        row_y = tactical.y + 42
+        row_y = tactical.y + 44
         for label, value in rows:
-            row_label = self._render_text(label.upper(), row_font, (128, 142, 188))
-            self.screen.blit(row_label, (tactical.x + 16, row_y))
+            self.screen.blit(
+                self._render_text(label, row_font, (128, 142, 188)),
+                (tactical.x + 16, row_y + 1),
+            )
             self._draw_text_in_rect(
                 value,
-                (tactical.x + 108, row_y, tactical.width - 124, 22),
-                font_size=20,
+                (tactical.x + 104, row_y, tactical.width - 120, 22),
+                font_size=19,
                 min_size=13,
                 color=(236, 239, 255),
+                bold=True,
                 align="right",
                 shadow=False,
             )
-            row_y += 23
+            row_y += 26
         self._draw_meter(
-            (tactical.x + 16, tactical.bottom - 18, tactical.width - 32, 8),
-            time_remaining / max(1, self.time_limit),
+            (tactical.x + 16, tactical.bottom - 18, tactical.width - 32, 7),
+            time_ratio,
             time_color,
         )
 
-        # === BASIS-STATUS UND KOMMANDO-LEISTE ===
+        # === BASIS-STATUS ===
         if self.eagle:
             eagle_ok = self.eagle.state == EagleState.PROTECTED
             eagle_ratio = self.eagle.health / max(1, self.eagle.max_health)
             if not eagle_ok:
                 eagle_color = Config.COLOR_ENEMY
-                eagle_text = "ADLERBASIS KRITISCH"
-            elif eagle_ratio <= 0.35:
+                eagle_text = "ADLERBASIS ZERSTÖRT"
+            elif eagle_ratio <= 0.4:
                 eagle_color = (255, 115, 80)
-                eagle_text = f"ADLERBASIS BESCHÄDIGT  LP {self.eagle.health}/{self.eagle.max_health}"
+                eagle_text = f"ADLERBASIS BESCHÄDIGT  •  {self.eagle.health}/{self.eagle.max_health}"
             else:
                 eagle_color = Config.COLOR_EAGLE
                 eagle_text = (
-                    f"ADLERBASIS SICHER  LP {self.eagle.health}/{self.eagle.max_health}"
+                    f"ADLERBASIS SICHER  •  {self.eagle.health}/{self.eagle.max_health}"
                 )
-            eagle_rect = pygame.Rect(
-                Config.WIDTH // 2 - 210, Config.HEIGHT - 100, 420, 48
-            )
+            eagle_rect = pygame.Rect(18, Config.HEIGHT - 76, 440, 52)
             self._draw_glass_panel(
-                eagle_rect, border_color=eagle_color, fill=(8, 10, 18, 155), radius=13
+                eagle_rect, border_color=eagle_color, fill=(8, 10, 18, 168), radius=13
+            )
+            self.screen.blit(
+                _eagle_icon(eagle_color), (eagle_rect.x + 10, eagle_rect.y + 6)
             )
             self._draw_text_in_rect(
                 eagle_text,
-                (eagle_rect.x + 14, eagle_rect.y + 6, eagle_rect.width - 28, 22),
-                font_size=21,
+                (eagle_rect.x + 60, eagle_rect.y + 6, eagle_rect.width - 76, 22),
+                font_size=20,
                 color=eagle_color,
                 bold=True,
+                align="left",
                 shadow=False,
             )
             self._draw_meter(
-                (eagle_rect.x + 18, eagle_rect.bottom - 16, eagle_rect.width - 36, 9),
+                (eagle_rect.x + 60, eagle_rect.bottom - 17, eagle_rect.width - 78, 8),
                 eagle_ratio,
                 eagle_color,
             )
 
         strip = pygame.Rect(Config.WIDTH // 2 - 470, Config.HEIGHT - 42, 940, 30)
         self._draw_glass_panel(
-            strip, border_color=(76, 86, 130), fill=(4, 6, 13, 138), radius=10
+            strip, border_color=(76, 86, 130), fill=(4, 6, 13, 150), radius=10
         )
-        controls = "ESC/P Pause   WASD Bewegen   Leertaste Feuern   V/C Musik   B/N SFX   M Stumm   F/F11 Vollbild"
+        controls = "ESC/P Pause   •   WASD + Leertaste (P2: Pfeile + Enter)   •   V/C Musik   •   B/N SFX   •   M Stumm   •   F11 Vollbild"
         self._draw_text_in_rect(
             controls,
             strip.inflate(-18, -4),
             font_size=18,
             color=(154, 166, 210),
             shadow=False,
+            min_size=12,
         )
 
         self._draw_volume_sliders()
@@ -6889,46 +8137,48 @@ class GameManager:
         if buttons:
             self.overlay_button_index %= len(buttons)
 
-        overlay = cached_fill_sprite(
-            Config.WIDTH,
-            Config.HEIGHT,
-            (0, 0, 0, 170),
-        )
+        overlay = cached_fill_sprite(Config.WIDTH, Config.HEIGHT, (2, 4, 10, 176))
         self.screen.blit(overlay, (0, 0))
+        if self.game_state == GameState.VICTORY:
+            self._draw_confetti(tick)
 
         panel_rect, button_rects = self._overlay_layout(buttons)
-        glow = cached_fill_sprite(
-            panel_rect.width + 44,
-            panel_rect.height + 44,
-            (100, 110, 220, 55),
-            24,
-        )
-        self.screen.blit(glow, (panel_rect.x - 22, panel_rect.y - 22))
-        pygame.draw.rect(self.screen, (18, 22, 42), panel_rect, border_radius=18)
-        pygame.draw.rect(self.screen, (112, 128, 210), panel_rect, 3, border_radius=18)
-
         title_color = (255, 255, 255)
+        border = (112, 128, 210)
         if "SIEG" in title:
-            title_color = (255, 220, 55)
+            title_color, border = (255, 220, 55), (255, 200, 80)
         elif any(word in title for word in ("FEHL", "GESCHEITERT", "VERLOREN")):
-            title_color = (255, 95, 95)
-        self._draw_text_in_rect(
-            title,
-            (panel_rect.x + 46, panel_rect.y + 42, panel_rect.width - 92, 72),
-            font_size=64,
-            color=title_color,
-            bold=True,
-        )
+            title_color, border = (255, 95, 95), (230, 90, 90)
+        self._draw_menu_panel(panel_rect, border)
+
+        if "SIEG" in title:
+            title_surface = self._title_surface(title, 70)
+            self.screen.blit(
+                title_surface,
+                title_surface.get_rect(center=(panel_rect.centerx, panel_rect.y + 76)),
+            )
+        else:
+            self._draw_text_in_rect(
+                title,
+                (panel_rect.x + 46, panel_rect.y + 40, panel_rect.width - 92, 72),
+                font_size=62,
+                color=title_color,
+                bold=True,
+            )
 
         if subtitle:
             self._draw_text_in_rect(
                 subtitle,
-                (panel_rect.x + 58, panel_rect.y + 124, panel_rect.width - 116, 38),
-                font_size=31,
+                (panel_rect.x + 50, panel_rect.y + 120, panel_rect.width - 100, 36),
+                font_size=28,
                 color=(214, 218, 238),
                 bold=True,
                 shadow=False,
+                min_size=14,
             )
+
+        if self.game_state in (GameState.GAME_OVER, GameState.VICTORY):
+            self._draw_match_stats(panel_rect)
 
         if buttons:
             mouse_pos = pygame.mouse.get_pos()
@@ -6936,18 +8186,36 @@ class GameManager:
                 rect = button_rects[i]
                 selected = i == self.overlay_button_index
                 hovered = rect.collidepoint(mouse_pos)
-                bg = (42, 46, 70) if hovered else (25, 29, 48)
                 if selected:
-                    bg = (50, 48, 34)
-                pygame.draw.rect(self.screen, bg, rect, border_radius=13)
+                    add_glow(
+                        self.screen,
+                        rect.centerx,
+                        rect.centery,
+                        rect.width // 2,
+                        color,
+                        0.14,
+                    )
+                    top, bottom = mix((44, 42, 32), color, 0.16), (18, 18, 26)
+                elif hovered:
+                    top, bottom = (46, 52, 80), (22, 26, 44)
+                else:
+                    top, bottom = (30, 35, 58), (15, 18, 32)
+                self.screen.blit(
+                    _cached_gradient(rect.width, rect.height, top, bottom, 13, 245),
+                    rect,
+                )
                 pulse = int(16 * math.sin(tick * 3.0 + i)) if selected else 0
-                border = (
+                border_color = (
                     tuple(min(255, max(0, c + pulse)) for c in color)
                     if (selected or hovered)
                     else (80, 88, 130)
                 )
                 pygame.draw.rect(
-                    self.screen, border, rect, 4 if selected else 2, border_radius=13
+                    self.screen,
+                    border_color,
+                    rect,
+                    3 if selected else 2,
+                    border_radius=13,
                 )
 
                 key_rect = pygame.Rect(rect.x + 15, rect.y + 11, 84, rect.height - 22)
@@ -6972,17 +8240,110 @@ class GameManager:
 
             self._draw_text_in_rect(
                 "↑/↓ wählen  •  Enter/Leertaste bestätigen  •  Touch/Klick direkt",
-                (panel_rect.x + 40, panel_rect.bottom - 44, panel_rect.width - 80, 26),
-                font_size=21,
+                (panel_rect.x + 40, panel_rect.bottom - 42, panel_rect.width - 80, 26),
+                font_size=20,
                 color=(150, 160, 202),
                 shadow=False,
             )
+
+    def _draw_confetti(self, tick) -> None:
+        """Fallendes, rotierendes Konfetti hinter dem Sieges-Panel."""
+        colors = [
+            (255, 215, 0),
+            (255, 90, 90),
+            (80, 255, 120),
+            (80, 150, 255),
+            (255, 255, 255),
+        ]
+        for index in range(48):
+            speed = 60 + (index * 37) % 70
+            x = (index * 131 + math.sin(tick * 1.3 + index) * 40) % Config.WIDTH
+            y = (index * 97 + tick * speed) % (Config.HEIGHT + 40) - 20
+            angle = tick * (2 + index % 4) + index
+            half_w = 3 + index % 3
+            half_h = 6
+            cos_a, sin_a = math.cos(angle), math.sin(angle)
+            points = [
+                (x + cos_a * dx - sin_a * dy, y + sin_a * dx + cos_a * dy)
+                for dx, dy in (
+                    (-half_w, -half_h * abs(cos_a) - 1),
+                    (half_w, -half_h * abs(cos_a) - 1),
+                    (half_w, half_h * abs(cos_a) + 1),
+                    (-half_w, half_h * abs(cos_a) + 1),
+                )
+            ]
+            pygame.draw.polygon(self.screen, colors[index % len(colors)], points)
+
+    def _match_summary(self) -> str:
+        elapsed = self.game_time // Config.FPS
+        duration = f"{elapsed // 60}:{elapsed % 60:02d}"
+        if self.wave_manager:
+            return f"Welle {self.wave_manager.current_wave}/{self.wave_manager.total_waves}   •   Dauer {duration}"
+        return f"{Config.MAPS[self.selected_map]['name']}   •   Dauer {duration}"
+
+    def _draw_match_stats(self, panel_rect) -> None:
+        """Kompakte Statistik-Tabelle pro Spieler fuer Endscreens."""
+        self._draw_text_in_rect(
+            self._match_summary(),
+            (panel_rect.x + 50, panel_rect.y + 160, panel_rect.width - 100, 24),
+            font_size=20,
+            color=(150, 162, 205),
+            shadow=False,
+        )
+        players = self.players or []
+        if not players:
+            return
+        column_width = min(260, (panel_rect.width - 80) // len(players))
+        start_x = panel_rect.centerx - column_width * len(players) // 2
+        label_font = self._get_font(18)
+        for index, player in enumerate(players):
+            stats = self.stats.get(player.player_id, self._fresh_stats())
+            x = start_x + index * column_width
+            box = pygame.Rect(x + 8, panel_rect.y + 192, column_width - 16, 124)
+            pygame.draw.rect(self.screen, (12, 16, 30), box, border_radius=12)
+            pygame.draw.rect(
+                self.screen, darken(player.color, 60), box, 2, border_radius=12
+            )
+            self._draw_text_in_rect(
+                f"SPIELER {player.player_id}",
+                (box.x + 12, box.y + 6, box.width - 24, 22),
+                font_size=19,
+                color=player.color,
+                bold=True,
+                shadow=False,
+            )
+            accuracy = (
+                f"{round(100 * stats['hits'] / stats['shots'])}%"
+                if stats["shots"]
+                else "-"
+            )
+            rows = (
+                ("Punkte", str(player.score)),
+                ("Abschüsse", str(stats["kills"])),
+                ("Präzision", accuracy),
+                ("Mauern", str(stats["bricks"])),
+            )
+            for row, (label, value) in enumerate(rows):
+                y = box.y + 32 + row * 22
+                self.screen.blit(
+                    self._render_text(label, label_font, (140, 150, 190)),
+                    (box.x + 14, y),
+                )
+                self._draw_text_in_rect(
+                    value,
+                    (box.right - 104, y, 90, 20),
+                    font_size=18,
+                    color=(236, 239, 255),
+                    bold=True,
+                    align="right",
+                    shadow=False,
+                )
 
     def _draw_paused(self) -> None:
         """Pause-Screen mit Tastatur-, Maus- und Touch-Bedienung."""
         self._draw_overlay(
             title="PAUSE",
-            subtitle="Spiel ist angehalten",
+            subtitle=f"{self._mode_label()}  •  {Config.MAPS[self.selected_map]['name']}",
             buttons=self._overlay_buttons_for_state(),
         )
 
@@ -6993,9 +8354,12 @@ class GameManager:
             GameMode.HORDE: "VERTEIDIGUNG GESCHEITERT",
             GameMode.MISSIONS: "MISSION FEHLGESCHLAGEN",
         }
+        subtitle = self._score_summary()
+        if self.time_limit and self.game_time >= self.time_limit * Config.FPS:
+            subtitle = "Die Zeit ist abgelaufen"
         self._draw_overlay(
             title=titles.get(self.game_mode, "RUN BEENDET"),
-            subtitle=self._score_summary(),
+            subtitle=subtitle,
             buttons=self._overlay_buttons_for_state(),
         )
         if not self._lose_played:
@@ -7003,7 +8367,7 @@ class GameManager:
             self._lose_played = True
 
     def _draw_victory(self) -> None:
-        """Victory-Screen mit denselben zugänglichen Overlay-Controls."""
+        """Victory-Screen mit Statistik und Konfetti."""
         subtitle = (
             self.mission_victory_text
             if self.game_mode == GameMode.MISSIONS and self.mission_victory_text
@@ -7016,18 +8380,6 @@ class GameManager:
         if not self._victory_played:
             self.sound_manager.play_win()
             self._victory_played = True
-
-        colors = [(255, 215, 0), (255, 90, 90), (80, 255, 120), (80, 150, 255)]
-        tick = pygame.time.get_ticks() / 1000
-        for index in range(18):
-            conf_x = int((index * 131 + tick * (28 + index % 5)) % Config.WIDTH)
-            conf_y = int((index * 73 + tick * (42 + index % 3)) % (Config.HEIGHT // 2))
-            pygame.draw.circle(
-                self.screen,
-                colors[index % len(colors)],
-                (conf_x, conf_y),
-                2 + index % 4,
-            )
 
     def run(self) -> None:
         """Hauptschleife mit fixer Simulation und garantierter SDL-Bereinigung."""

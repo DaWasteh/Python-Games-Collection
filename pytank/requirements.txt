@@ -1,1 +1,4 @@
-pygame>=2.6.1,<3
+# Getestete Laufzeitbasis. Python 3.14 nutzt das API-kompatible pygame-ce,
+# weil fuer pygame 2.6.1 dort keine Wheels existieren.
+pygame>=2.6.1,<3; python_version < "3.14"
+pygame-ce>=2.5.8,<3; python_version >= "3.14"

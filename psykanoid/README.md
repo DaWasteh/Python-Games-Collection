@@ -7,7 +7,11 @@ Psykanoid ist ein schnelles Neon-Breakout für **einen oder zwei lokale Spieler*
 - **Solo-Run und lokales Neon-Duell**
 - Zwei getrennte Bälle und Leben im Duell; Treffer können weiterhin Punkte „stehlen“
 - Präzise Kreis-gegen-Rechteck-Kollisionen ohne falsche Ecktreffer
-- Normale und verstärkte Steine mit sichtbarem Schadenszustand
+- Normale, verstärkte und gepanzerte Steine mit sichtbarem Schadenszustand
+- Sechs Level-Layouts mit Einflug-Animation, danach mit wachsendem Panzeranteil
+- Combo-Bonus für Serien ohne Paddle-Kontakt mit steigender Tonhöhe
+- Neon-Optik mit additiven Glows, Synthwave-Boden, Schockwellen, Splittern, Screen-Shake und Punkte-Popups
+- Game-Over-Statistik pro Spieler und Sitzungsrekord
 - Fortlaufende Level, steigendes Balltempo und Level-Bonus
 - Maus-, Tastatur- und Fullscreen-Bedienung
 - Automatische Pause bei Fokusverlust
@@ -42,7 +46,8 @@ Im Pause-Menü: `P`/`Esc` fortsetzen, `R` neu starten, `Q` zum Hauptmenü.
 
 ## Spielregeln
 
-- Ein zerstörter Stein bringt **100 Punkte**, ein erster Treffer auf einen verstärkten Stein **20 Punkte**.
+- Ein zerstörter Stein bringt **100 Punkte**, jeder Treffer auf einen noch stehenden verstärkten oder gepanzerten Stein **20 Punkte**.
+- Jeder weitere zerstörte Stein ohne Paddle-Kontakt erhöht die Combo und bringt **25 Bonuspunkte** mehr (höchstens +200).
 - Ein verfehlter eigener Ball kostet ein Leben und bis zu **50 Punkte**.
 - Im Duell bestimmt der letzte Paddle-Treffer, wer die nächsten Steinpunkte erhält. Das Leben bleibt korrekt dem ursprünglichen Ballbesitzer zugeordnet.
 - Sind alle Steine zerstört, startet das nächste Level. Jeder noch aktive Spieler erhält **500 Bonuspunkte**.
@@ -51,7 +56,7 @@ Im Pause-Menü: `P`/`Esc` fortsetzen, `R` neu starten, `Q` zum Hauptmenü.
 
 ## Installation und Start
 
-Unterstützt wird Python **3.10 bis 3.12**.
+Unterstützt wird Python **3.10 bis 3.14** (ab 3.14 automatisch mit `pygame-ce`).
 
 ```bash
 git clone https://github.com/DaWasteh/Python-Games-Collection.git
@@ -77,16 +82,16 @@ set SDL_AUDIODRIVER=dummy
 python -m unittest discover -s psykanoid/tests -p "test_*.py" -v
 ```
 
-Geprüft werden unter anderem Start und Rendering, Paddle-Grenzen, Ball-/Lebenszuordnung, echte Kreiskollisionen, Brick-Reaktion, Launch-Verhalten, Pause/Reset und das Audioformat.
+Geprüft werden unter anderem Start und Rendering aller Ansichten, Paddle-Grenzen, Ball-/Lebenszuordnung, echte Kreiskollisionen, Tunneling bei hohem Tempo, Mindest-Abprallwinkel, Paddle-Seitenkontakte, Level-Layouts, Brick-Reaktion, Launch-Verhalten, Game-Over-Eingabesperre, Pause/Reset und das Audioformat.
 
 ## Technik
 
-- Python 3.10–3.12
-- Pygame 2.6+
+- Python 3.10–3.14
+- Pygame 2.6+ bzw. pygame-ce 2.5+ (Python 3.14)
 - Logische Auflösung: 1024 × 768, skalierbares Fenster mit Fallback
 - Gameplay: feste 60-Hz-Simulation
 - Menüs/Pause: ressourcenschonende 30 FPS
-- Version: **1.1.0**
+- Version: **1.2.0**
 
 ## Standalone-EXE
 
